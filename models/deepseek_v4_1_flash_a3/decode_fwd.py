@@ -28,7 +28,12 @@ import pypto.language.distributed as pld
 from . import config as C
 from .driver import forward_validation_argv, main
 
-_argv = forward_validation_argv(sys.argv[1:], mode="decode") if __name__ == "__main__" else []
+# The device-step entry imports the same capacity-specialized encoder and decoder.
+_argv = []
+if __name__ == "__main__":
+    _argv = forward_validation_argv(sys.argv[1:], mode="decode")
+elif "--device-decode-step" in sys.argv:
+    _argv = sys.argv[1:]
 _shape_parser = argparse.ArgumentParser(add_help=False)
 _shape_parser.add_argument("--decode-capacity", type=int, choices=[16, C.DECODE_INPUT_MAX_TOKENS],
                            default=C.DECODE_INPUT_MAX_TOKENS)
@@ -988,7 +993,11 @@ def l3_decode_fwd(
 
 def validate():
     """Compile the bounded packed Decode graph by default."""
-    main(l3_decode_fwd, mode="decode", capacity=DECODE_CAPACITY, slab_rows=MOE_TOKENS, argv=_argv)
+    program = l3_decode_fwd
+    if "--device-decode-step" in _argv:
+        from .device_step_fwd import l3_device_step
+        program = l3_device_step
+    main(program, mode="decode", capacity=DECODE_CAPACITY, slab_rows=MOE_TOKENS, argv=_argv)
 
 
 if __name__ == "__main__":

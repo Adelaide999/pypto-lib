@@ -35,7 +35,7 @@ from .engram import HostEngram
 from .host import prepare_resident_inputs
 from .utils import DECODE_CACHE_NAMES, decode_cache_views, prepare_decode_inputs
 from .weights import Checkpoint, ResidentWeights
-from .replay import DecodeInputs, LogitValidationError, reset_caches, run_request
+from .replay import DecodeInputs, DeviceStepInputs, LogitValidationError, reset_caches, run_request
 from .swimlane import profile_program_dirs, summarize_swimlanes
 
 
@@ -256,8 +256,15 @@ def open_resident_graphs(
                                                request_slots=request_slots)
         decode_template = prepare_decode_inputs(decode_values)
         # TP peers read the same active or idle inputs until the synchronous forward completes.
-        decode_inputs = DecodeInputs({name: value for name, value in decode_template.items()
-                                      if name in names[1] and name not in constants})
+        input_type = DecodeInputs
+        if getattr(args, "device_decode_step", False):
+            input_type = DeviceStepInputs
+            if getattr(args, "single_token_host_rows", False):
+                from .single_token_rows import SingleTokenDecodeInputs
+                input_type = SingleTokenDecodeInputs
+        decode_inputs = input_type(
+            {name: value for name, value in decode_template.items() if name in names[1] and name not in constants},
+        )
         host_io = {"logits": torch.empty((args.max_new_tokens, M.vocab_size), dtype=torch.float32).share_memory_(),
                    "sampled_ids": torch.empty(8, dtype=torch.int32).share_memory_()}
         if request_slots > 1:

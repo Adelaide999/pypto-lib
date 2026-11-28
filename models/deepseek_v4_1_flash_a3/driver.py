@@ -115,12 +115,15 @@ def manifest(mode, capacity, history_capacity=HISTORY_CAPACITY, *, slab_rows=64,
             "rms_norm_eps": attention_format.rms_norm_eps, "sources": sources}
 
 
-def load_manifest(directory, *, mode, capacity=None, request_slots=1, attention_format=C.ATTENTION_FORMAT):
+def load_manifest(directory, *, mode, capacity=None, request_slots=1,
+                  attention_format=C.ATTENTION_FORMAT, device_step=False):
     """Reject artifacts from a different topology, dtype ABI or source snapshot."""
     path = Path(directory) / "a3_manifest.json"
     if not path.is_file():
         raise ValueError(f"Missing {path}. Compile this phase with {mode}_fwd --compile-only")
     actual = json.loads(path.read_text())
+    if actual.get("device_decode_step", False) != device_step:
+        raise ValueError("Decode position mode differs from the compiled artifact")
     slab_rows = actual.get("moe_slab_rows")
     if mode == "decode" and actual["capacity"] not in (16, C.DECODE_INPUT_MAX_TOKENS):
         raise ValueError(f"artifact {path} has incompatible Decode capacity")
@@ -136,7 +139,7 @@ def load_manifest(directory, *, mode, capacity=None, request_slots=1, attention_
 
 
 def compile_generation_graphs(prefill_dir, decode_dir, *, devices, context, prefill_capacity,
-                              prefill_slab_rows, decode_capacity=16, request_slots=1, checkpoint=None):
+                              prefill_slab_rows, decode_capacity=16, request_slots=1, checkpoint=None, device_step=False):
     """Compile each phase in its own process with the matching runtime ABI."""
     for phase, directory in (("prefill", prefill_dir), ("decode", decode_dir)):
         cmd = [sys.executable, str(Path(__file__).with_name(f"{phase}_fwd.py")), "--compile-only", "--prepare-windows",
@@ -147,6 +150,8 @@ def compile_generation_graphs(prefill_dir, decode_dir, *, devices, context, pref
         if phase == "prefill":
             cmd.extend(("--capacity", str(prefill_capacity), "--prefill-moe-slab-rows", str(prefill_slab_rows)))
         else:
+            if device_step:
+                cmd.append("--device-decode-step")
             cmd.extend(("--decode-capacity", str(decode_capacity)))
         subprocess.run(cmd, check=True)
 
@@ -217,7 +222,20 @@ def main(function, *, mode, capacity, slab_rows=None, argv=None):
     parser.add_argument("--execution-log", type=Path)
     parser.add_argument("--report", type=Path)
     parser.add_argument("--request-slots-per-dp", type=int, choices=range(1, C.MAX_BATCH_PER_DP + 1), default=1)
+    parser.add_argument("--sampled-id-only", action="store_true", help="Read only the greedy ID outside logit checks")
+    parser.add_argument("--resident-decode-inputs", action="store_true", help="Reuse single-request Decode inputs")
+    parser.add_argument("--device-decode-step", action="store_true", help="Advance positions in the single-slot Decode graph")
+    parser.add_argument("--single-token-host-rows", action="store_true", help="Reuse Engram history and the active TP input prefix")
     args = parser.parse_args(argv)
+    if args.single_token_host_rows and not args.device_decode_step:
+        parser.error("--single-token-host-rows requires --device-decode-step")
+    if args.device_decode_step:
+        if args.tp != 4 or args.request_slots_per_dp != 1 or args.decode_capacity not in (None, 16):
+            parser.error("--device-decode-step requires TP4, one request slot and Decode capacity 16")
+        if args.compile_only and (mode != "decode" or capacity != 16 or not args.prepare_windows):
+            parser.error("Compile device positions with decode_fwd --decode-capacity 16 --prepare-windows")
+        args.resident_decode_inputs = True
+        args.sampled_id_only = True
     if args.request_slots_per_dp != 1 and not args.compile_only:
         parser.error("Use the packed session API to execute multi-slot artifacts")
     app_request = args.prompt is not None or args.tokens is not None or args.tokens_file is not None
@@ -263,6 +281,8 @@ def main(function, *, mode, capacity, slab_rows=None, argv=None):
         if manifest(mode, capacity, context, slab_rows=slab_rows, request_slots=args.request_slots_per_dp) != snapshot:
             raise RuntimeError("Model sources changed during compilation")
         path = Path(result.work_dir) / "a3_manifest.json"
+        if args.device_decode_step:
+            snapshot["device_decode_step"] = True
         path.write_text(json.dumps(snapshot, indent=2) + "\n")
         print(f"A3_ARTIFACT {result.work_dir}", flush=True)
         return
@@ -283,12 +303,13 @@ def main(function, *, mode, capacity, slab_rows=None, argv=None):
         context = args.context_capacity or (16384 if app_request else HISTORY_CAPACITY)
         prefill_capacity = args.capacity or ((args.chunk_size + 15) // 16 * 16)
         compile_generation_graphs(
-            args.runtime_dir, args.decode_runtime_dir, devices=args.devices, context=context, checkpoint=args.checkpoint,
-            prefill_capacity=prefill_capacity, decode_capacity=args.decode_capacity or 16,
+            args.runtime_dir, args.decode_runtime_dir, devices=args.devices, context=context,
+            checkpoint=args.checkpoint, prefill_capacity=prefill_capacity,
+            decode_capacity=args.decode_capacity or 16, device_step=args.device_decode_step,
             prefill_slab_rows=args.prefill_moe_slab_rows or default_prefill_slab_rows(prefill_capacity),
         )
     manifests = (load_manifest(args.runtime_dir, mode="prefill"),
-                 load_manifest(args.decode_runtime_dir, mode="decode", capacity=args.decode_capacity))
+                 load_manifest(args.decode_runtime_dir, mode="decode", capacity=args.decode_capacity, device_step=args.device_decode_step))
     if args.capacity is not None and function is None and args.capacity != manifests[0]["capacity"]:
         parser.error("Requested capacity differs from the compiled Prefill artifact")
     slab_rows = manifests[0]["moe_slab_rows"]

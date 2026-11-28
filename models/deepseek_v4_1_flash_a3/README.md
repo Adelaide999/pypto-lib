@@ -66,6 +66,20 @@ Running `python -m models.deepseek_v4_1_flash_a3.prefill_fwd -d 0` compares the
 layer-20 replay gather against CPU indexing on one device. It covers layer ranges
 starting at 0, 19 and 20. Pass `--compile-only` to compile the full forward graph.
 
+For single-request greedy generation, the following switches are opt-in:
+
+* `--sampled-id-only` reads the owner rank's sampled ID each step. Reference
+  checks, cache audits and `--dump-logits` still read the full vocabulary.
+* `--resident-decode-inputs` seeds all ranks on the first Decode step, then
+  uploads only the active TP group's changing input spans.
+* `--device-decode-step` enables both options above and advances positions and
+  cache coordinates on the device. Compile Decode with this flag and
+  `--prepare-windows --decode-capacity 16`, then pass the flag to `generate`.
+  It requires DP4/TP4 and one request slot. Auto-compilation via `generate`
+  selects the matching graph. Prefill uses the ordinary graph.
+* With device positions enabled, `--single-token-host-rows` reuses CPU Engram
+  history and stages one shared copy of the active ranks' token input prefix.
+
 For the bundled 8192-token replay, build Prefill with `--capacity 8192`
 and `--prefill-moe-slab-rows 2048`, Decode with `--decode-capacity 16`, and both
 programs with `--context-capacity 8200`. Run the compiled pair with

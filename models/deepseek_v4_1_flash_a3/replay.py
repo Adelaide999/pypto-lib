@@ -36,6 +36,12 @@ class DecodeInputs:
             offsets[name] = size
             size = (size + value.nbytes + 511) // 512 * 512
         self.images = torch.zeros((3, size), dtype=torch.uint8).share_memory_()
+        # Only the unused hidden rows can be skipped. Metadata-only images copy in full.
+        self.token_prefix_bytes = self.tail_offset = size
+        if "x_hc" in template:
+            hidden = template["x_hc"]
+            self.token_prefix_bytes = offsets["x_hc"] + hidden[0].nbytes
+            self.tail_offset = offsets["x_hc"] + hidden.nbytes
         self.fields = []
         for image in self.images:
             fields = {}
@@ -59,15 +65,22 @@ class DecodeInputs:
                     value = inputs[False][name]
                 fields[name].copy_(value)
 
-    def stage_token(self, weights, engram, token, position, owner):
-        """Fill the live row in the two active TP input images for a single Decode token."""
-        ids = torch.tensor([token], dtype=torch.int64)
-        pos = torch.tensor([position], dtype=torch.int32)
-        req = torch.zeros(1, dtype=torch.int32)
+    def position_rows(self, start, count):
+        """Map a consecutive single-request Decode range using the resident page tables."""
+        pos = torch.arange(start, start + count, dtype=torch.int32)
+        req = torch.zeros_like(pos)
         table = self.fields[0]["c1a_index_block_table"]
         c2a_table = self.fields[0]["c2a_index_block_table"]
         slot, window, _ = window_metadata(pos, req, table)
         compressed_slot = paged_slots(pos, req, c2a_table, C.BLOCK_SIZE, 2, True)
+        return pos, slot, window, slot, compressed_slot
+
+    def stage_token(self, weights, engram, token, position, owner, *, position_rows=None):
+        """Fill the live row in the owner and peer Decode images."""
+        ids = torch.tensor([token], dtype=torch.int64)
+        pos, slot, window, c1a_slot, compressed_slot = (
+            self.position_rows(position, 1) if position_rows is None else position_rows
+        )
         embedding = weights.lookup_rows(ids)
         lookup = engram.lookup(ids, 1, position, request_id=owner)
         for image, fields in enumerate(self.fields[1:], 1):
@@ -76,16 +89,51 @@ class DecodeInputs:
             fields["position_ids"][:1].copy_(pos)
             fields["window_slots"][:1].copy_(slot)
             fields["window_indices"][:1].copy_(window)
-            fields["c1a_compressed_slots"][:1].copy_(slot)
+            fields["c1a_compressed_slots"][:1].copy_(c1a_slot)
             fields["c2a_compressed_slots"][:1].copy_(compressed_slot)
             fields["token_to_req_indices"][0] = 0
             fields["query_start_loc"][1] = 1
             fields["logit_row_indices"][0] = 0 if image == 2 else -1
 
+    def upload_live(self, runtime, rank, owner):
+        image = self.images[2 if rank == owner else 1]
+        target = self.devices[rank].data_ptr
+        runtime.copy_to(target, image.data_ptr(), self.token_prefix_bytes, worker_id=rank)
+        if self.tail_offset < image.nbytes:
+            runtime.copy_to(target, image.data_ptr(), image.nbytes - self.tail_offset,
+                            dst_offset=self.tail_offset, src_offset=self.tail_offset, worker_id=rank)
+
     def upload(self, runtime, rank, owner):
         slot = 2 if rank == owner else int(rank // C.TP_SIZE == owner // C.TP_SIZE)
         image = self.images[slot]
         runtime.copy_to(self.devices[rank].data_ptr, image.data_ptr(), image.nbytes, worker_id=rank)
+
+
+class DeviceStepInputs(DecodeInputs):
+    """Keep positions outside the contiguous per-token upload."""
+
+    def __init__(self, template):
+        first = ("pre_mix", "engram_lookup", "x_hc")
+        ordered = {name: template[name] for name in first}
+        ordered.update(template)
+        super().__init__(ordered)
+
+    def stage_token(self, weights, engram, token, position, owner, *, seed_position=False):
+        ids = torch.tensor([token], dtype=torch.int64)
+        embedding = weights.lookup_rows(ids)
+        lookup = engram.lookup(ids, 1, position, request_id=owner)
+        for slot, fields in enumerate(self.fields[1:], 1):
+            fields["x_hc"][0].copy_(embedding)
+            fields["engram_lookup"][:, :1].copy_(lookup)
+            if seed_position:
+                fields["position_ids"][0] = position - 1
+                fields["token_to_req_indices"][0] = 0
+                fields["query_start_loc"][1] = 1
+                fields["logit_row_indices"][0] = 0 if slot == 2 else -1
+
+    def upload_live(self, runtime, rank, owner):
+        image = self.images[2 if rank == owner else 1]
+        runtime.copy_to(self.devices[rank].data_ptr, image.data_ptr(), self.token_prefix_bytes, worker_id=rank)
 
 
 class LogitValidationError(ValueError):
@@ -115,6 +163,11 @@ def run_request(
     counts = {name: arguments[1][name] for name in ("moe_num_tokens", "attention_num_tokens")}
     logit_buffer = host_io["logits"]
     sampled = host_io["sampled_ids"]
+    device_step = getattr(options, "device_decode_step", False)
+    resident = getattr(options, "resident_decode_inputs", False)
+    check_logits = (not getattr(options, "sampled_id_only", False) or reference is not None
+                    or save_logits is not None or audit is not None)
+    report.update(full_logits_readback=check_logits, resident_decode_inputs=resident, device_decode_step=device_step)
     report.update(prefill_calls=0, decode_calls=0, output_sequences=[], logit_checks=[], cache_checks=[],
                   teacher_forced=trace is not None, label=label, instrumented_cache_audits=audit is not None,
                   profiled=profile)
@@ -144,9 +197,20 @@ def run_request(
                 start_row = call * options.chunk_size
                 current_ids = prompt[start_row:start_row + options.chunk_size]
             if index:
-                idle_uploads = [uploads.submit(decode_inputs.upload, runtime, rank, owner)
-                                for rank in range(16) if rank // C.TP_SIZE != request["dp_rank"]]
-                decode_inputs.stage_token(weights, engram, current_ids[0], committed, owner)
+                idle_uploads = []
+                if not resident or step == 1:
+                    idle_uploads = [uploads.submit(decode_inputs.upload, runtime, rank, owner)
+                                    for rank in range(C.EP_SIZE) if rank // C.TP_SIZE != request["dp_rank"]]
+                if device_step:
+                    decode_inputs.stage_token(weights, engram, current_ids[0], committed, owner, seed_position=step == 1)
+                elif resident:
+                    row = (step - 1) % 32
+                    if row == 0:
+                        page_rows = decode_inputs.position_rows(committed, min(32, options.max_new_tokens - step))
+                    rows = tuple(field[row:row + 1] for field in page_rows)
+                    decode_inputs.stage_token(weights, engram, current_ids[0], committed, owner, position_rows=rows)
+                else:
+                    decode_inputs.stage_token(weights, engram, current_ids[0], committed, owner)
                 if trace is not None:
                     report["decode_input_ids"].append(current_ids[0])
             else:
@@ -179,7 +243,8 @@ def run_request(
 
             def upload_rank(rank):
                 if index:
-                    decode_inputs.upload(runtime, rank, owner)
+                    upload = decode_inputs.upload_live if resident and step > 1 else decode_inputs.upload
+                    upload(runtime, rank, owner)
                     return
                 active = rank // C.TP_SIZE == request["dp_rank"]
                 for name, value in inputs[active].items():
@@ -223,18 +288,22 @@ def run_request(
             report["decode_calls" if index else "prefill_calls"] += 1
             if step < 0:
                 continue
-            logits = logit_buffer[step]
-            for name, value in (("logits", logits), ("sampled_ids", sampled)):
-                runtime.copy_from(value.data_ptr(), ranks[index][owner][name].data_ptr,
-                                  value.numel() * value.element_size(), worker_id=owner)
-            row = logits.numpy()
-            if not np.isfinite(row).all():
-                raise FloatingPointError("nonfinite owner logits")
-            token = int(row.argmax())
-            if token != int(sampled[0]):
-                raise RuntimeError("device greedy token differs from the complete vocabulary argmax")
+            runtime.copy_from(sampled.data_ptr(), ranks[index][owner]["sampled_ids"].data_ptr,
+                              sampled.element_size(), worker_id=owner)
+            token = int(sampled[0])
+            if not 0 <= token < logit_buffer.shape[1]:
+                raise RuntimeError(f"device returned an invalid greedy token ID: {token}")
+            if check_logits:
+                logits = logit_buffer[step]
+                runtime.copy_from(logits.data_ptr(), ranks[index][owner]["logits"].data_ptr, logits.nbytes,
+                                  worker_id=owner)
+                row = logits.numpy()
+                if not np.isfinite(row).all():
+                    raise FloatingPointError("nonfinite owner logits")
+                if token != int(row.argmax()):
+                    raise RuntimeError("device greedy token differs from the complete vocabulary argmax")
+                observed_logits.append(logits)
             generated.append(token)
-            observed_logits.append(logits)
             token_times.append(time.monotonic())
             report["output_sequences"] = [{"request_id": request["request_id"], "token_ids": generated.copy()}]
             print("A3_TOKEN", json.dumps(dict(label=label, step=step + 1, token_id=token, committed=committed)), flush=True)
