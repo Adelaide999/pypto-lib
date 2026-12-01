@@ -14,13 +14,15 @@ import torch
 
 from .activation_quant import (
     _quantize_prefill_rows,
+    quantize_projection_activation,
     _tile_rsqrt_for_norm,
     normalize_quantize_prefill_projection,
     normalize_quantize_projection_activation,
 )
-from .config import FLASH as M, TP_SIZE
+from .config import BF16_QA_KV, FLASH as M, TP_SIZE
 from .dsl_types import T_DYN
 from .gemm import (
+    make_gemm_bf16_native,
     gemm_int8_pair_columns,
     gemm_int8_tiled_nz,
     golden_dynamic_int8,
@@ -285,6 +287,57 @@ def _finish_decode_q(
 
 
 @pl.jit.inline(auto_scope=False)
+def _bf16_qkv_input(x: pl.Tensor, scale_slot: pl.Tensor, num_tokens: pl.Scalar[pl.INT32]):
+    return x, scale_slot
+
+
+@pl.jit.inline(auto_scope=False)
+def _int8_qkv_input(x: pl.Tensor, scale_slot: pl.Tensor, num_tokens: pl.Scalar[pl.INT32]):
+    return quantize_projection_activation(x, num_tokens, D, True, True)
+
+
+# Bind the native GEMM before tracing so the compiler only sees one operand dtype.
+prepare_qkv_input = _bf16_qkv_input if BF16_QA_KV else _int8_qkv_input
+
+
+def make_prefill_input_projection(columns, name, n_tile, k_tile, m_tile, small_n_tile):
+    if BF16_QA_KV:
+        gemm = make_gemm_bf16_native(k_subtile=0, weight_k=D, weight_n=columns)
+
+        @pl.jit.inline(auto_scope=False)
+        def project_bf16(
+            source: pl.Tensor, scales: pl.Tensor, weight: pl.Tensor, weight_scale: pl.Tensor,
+            output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
+        ):
+            return gemm(source, weight, output, num_tokens, D, columns, 128, 256, 24, name, 0, 0, 16, 2, 0)
+
+        return project_bf16
+
+    @pl.jit.inline(auto_scope=False)
+    def project_int8(
+        payload: pl.Tensor, scales: pl.Tensor, weight: pl.Tensor, weight_scale: pl.Tensor,
+        output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
+    ):
+        if num_tokens >= PREFILL_QKV_MIN_ROWS:
+            gemm_int8_tiled_nz(payload, scales, weight, weight_scale, output, num_tokens,
+                               D, columns, name, n_tile, k_tile, m_tile)
+        else:
+            gemm_int8_tiled_nz(payload, scales, weight, weight_scale, output, num_tokens,
+                               D, columns, name, small_n_tile, 256, 16)
+        return output
+
+    return project_int8
+
+
+_project_qa = make_prefill_input_projection(
+    Q_LORA, "proj_q_a", Q_A_N_TILE, PREFILL_Q_A_K_TILE, PREFILL_Q_A_M_TILE, Q_A_N_TILE,
+)
+_project_kv = make_prefill_input_projection(
+    HEAD_DIM, "proj_kv", PREFILL_Q_B_KV_N_TILE, PREFILL_Q_B_KV_K_TILE, PREFILL_Q_B_KV_M_TILE, KV_N_TILE,
+)
+
+
+@pl.jit.inline(auto_scope=False)
 def q_proj_rope(
     payload: pl.Tensor,
     scales: pl.Tensor,
@@ -301,16 +354,7 @@ def q_proj_rope(
 ):
     tokens = pl.tensor.dim(query_latent, 0)
     projected = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
-    if num_tokens >= PREFILL_QKV_MIN_ROWS:
-        gemm_int8_tiled_nz(
-            payload, scales, wq_a, wq_a_scale, projected, num_tokens, D, Q_LORA, "proj_q_a",
-            Q_A_N_TILE, PREFILL_Q_A_K_TILE, PREFILL_Q_A_M_TILE,
-        )
-    else:
-        gemm_int8_tiled_nz(
-            payload, scales, wq_a, wq_a_scale, projected, num_tokens,
-            D, Q_LORA, "proj_q_a", Q_A_N_TILE, 256, 16,
-        )
+    _project_qa(payload, scales, wq_a, wq_a_scale, projected, num_tokens)
     padded_rows = (tokens + 15) // 16 * 16
     qb_payload = pl.create_tensor([padded_rows, Q_LORA], dtype=pl.INT8)
     qb_scales = pl.create_tensor([padded_rows, 1], dtype=pl.FP32)
@@ -373,16 +417,7 @@ def kv_proj_rope(
     window_kv: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
 ):
-    if num_tokens >= PREFILL_QKV_MIN_ROWS:
-        gemm_int8_tiled_nz(
-            payload, scales, wkv, wkv_scale, kv_projection, num_tokens, D, HEAD_DIM, "proj_kv",
-            PREFILL_Q_B_KV_N_TILE, PREFILL_Q_B_KV_K_TILE, PREFILL_Q_B_KV_M_TILE,
-        )
-    else:
-        gemm_int8_tiled_nz(
-            payload, scales, wkv, wkv_scale, kv_projection, num_tokens,
-            D, HEAD_DIM, "proj_kv", KV_N_TILE, 256, 16,
-        )
+    _project_kv(payload, scales, wkv, wkv_scale, kv_projection, num_tokens)
     if num_tokens >= 64:
         window_kv = normalize_rotate_prefill_kv(
             kv_projection, kv_norm_weight,
@@ -447,6 +482,43 @@ def _project_decode_qa_kv_one_row(
 
 
 @pl.jit.inline(auto_scope=False)
+def _bf16_decode_inputs(
+    payload: pl.Tensor, scales: pl.Tensor, wq_a: pl.Tensor, wq_a_scale: pl.Tensor,
+    wkv: pl.Tensor, wkv_scale: pl.Tensor, projected_q: pl.Tensor, projected_kv: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+):
+    _project_qa(payload, scales, wq_a, wq_a_scale, projected_q, num_tokens)
+    _project_kv(payload, scales, wkv, wkv_scale, projected_kv, num_tokens)
+    return projected_q, projected_kv
+
+
+@pl.jit.inline(auto_scope=False)
+def _int8_decode_inputs(
+    payload: pl.Tensor, scales: pl.Tensor, wq_a: pl.Tensor, wq_a_scale: pl.Tensor,
+    wkv: pl.Tensor, wkv_scale: pl.Tensor, projected_q: pl.Tensor, projected_kv: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+):
+    if num_tokens == 1:
+        _project_decode_qa_kv_one_row(
+            payload, scales, wq_a, wkv, wq_a_scale, wkv_scale, projected_q, projected_kv,
+            DECODE_QA_KV_N_TILE, DECODE_QA_KV_K_TILE,
+        )
+    else:
+        gemm_int8_tiled_nz(
+            payload, scales, wq_a, wq_a_scale, projected_q, num_tokens,
+            D, Q_LORA, "proj_q_a_decode_k512_n128", 128, 512, 16,
+        )
+        gemm_int8_tiled_nz(
+            payload, scales, wkv, wkv_scale, projected_kv, num_tokens,
+            D, HEAD_DIM, "proj_kv_decode_k512_n128", 128, 512, 16,
+        )
+    return projected_q, projected_kv
+
+
+_decode_input_projections = _bf16_decode_inputs if BF16_QA_KV else _int8_decode_inputs
+
+
+@pl.jit.inline(auto_scope=False)
 def decode_qkv_proj_rope(
     payload: pl.Tensor,
     scales: pl.Tensor,
@@ -468,20 +540,8 @@ def decode_qkv_proj_rope(
     tokens = pl.tensor.dim(query_latent, 0)
     projected_q = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     projected_kv = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    if num_tokens == 1:
-        _project_decode_qa_kv_one_row(
-            payload, scales, wq_a, wkv, wq_a_scale, wkv_scale, projected_q, projected_kv,
-            DECODE_QA_KV_N_TILE, DECODE_QA_KV_K_TILE,
-        )
-    else:
-        gemm_int8_tiled_nz(
-            payload, scales, wq_a, wq_a_scale, projected_q, num_tokens,
-            D, Q_LORA, "proj_q_a_decode_k512_n128", 128, 512, 16,
-        )
-        gemm_int8_tiled_nz(
-            payload, scales, wkv, wkv_scale, projected_kv, num_tokens,
-            D, HEAD_DIM, "proj_kv_decode_k512_n128", 128, 512, 16,
-        )
+    _decode_input_projections(payload, scales, wq_a, wq_a_scale, wkv, wkv_scale,
+                              projected_q, projected_kv, num_tokens)
     query_latent, query, qb_payload, qb_scales = _finish_decode_q(
         projected_q, q_norm_weight, wq_b, wq_b_scale, rope_cos, rope_sin,
         query_latent, query, num_tokens,
@@ -546,14 +606,11 @@ def golden_qkv_proj_rope(
         wkv = unpack_fp8_nz(wkv)
 
     def project(value, weight, scale):
-        if sequential_query and scale is not None:
-            return golden_dynamic_int8(value, weight, scale)
+        if weight.dtype == torch.bfloat16:
+            return (value.float() @ weight.float()).bfloat16()
         return golden_dynamic_int8(value, weight, scale)
 
-    if wq_a_scale is not None:
-        projected = golden_dynamic_int8(x, wq_a, wq_a_scale)
-    else:
-        projected = golden_dynamic_int8(x, wq_a, wq_a_scale)
+    projected = project(x, wq_a, wq_a_scale)
     qr = golden_rms_norm(projected, q_norm_weight)
     head_dim = wkv.shape[-1]
     num_heads = wq_b.shape[-1] // head_dim

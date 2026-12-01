@@ -13,10 +13,10 @@ import pypto.language.distributed as pld
 from .config import TP_SIZE
 from .config import COMPRESSED_CACHE_GROUP, INDEX_CACHE_GROUP, WINDOW_CACHE_GROUP, FLASH as M
 from .dsl_types import (
-    B_DYN, CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN, INDEX_POOL_BLOCKS_DYN, ORI_BLOCKS_DYN, TABLE_DYN, T_DYN,
+    QA_KV_DTYPE, B_DYN, CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN, INDEX_POOL_BLOCKS_DYN, ORI_BLOCKS_DYN, TABLE_DYN, T_DYN,
     LOCAL_T_DYN,
 )
-from .hc import hc_decode_mixes, hc_head_norm_quantize_decode
+from .hc import hc_decode_mixes, hc_head_norm_qkv_decode
 from .decode_indexer import c1a_index, score_reindex, select_pool_index_topk
 from .qkv_proj_rope import decode_qkv_proj_rope
 from .sparse_attention import (
@@ -52,12 +52,12 @@ def decode_c1a_reindex(
     hc_attn_scale: pl.Tensor[[3], pl.FP32],
     hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[D], pl.BF16],
-    wq_a: pl.Tensor[[D, Q_LORA], pl.INT8, pl.NZ],
+    wq_a: pl.Tensor[[D, Q_LORA], QA_KV_DTYPE, pl.NZ],
     wq_a_scale: pl.Tensor[[1, Q_LORA], pl.FP32, pl.ND],
     q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.INT8, pl.NZ],
     wq_b_scale: pl.Tensor[[1, LOCAL_H * HEAD_DIM], pl.FP32, pl.ND],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.INT8, pl.NZ],
+    wkv: pl.Tensor[[D, HEAD_DIM], QA_KV_DTYPE, pl.NZ],
     wkv_scale: pl.Tensor[[1, HEAD_DIM], pl.FP32, pl.ND],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
@@ -98,8 +98,8 @@ def decode_c1a_reindex(
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
     x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
-    proj_payload, proj_scales, x_ready = hc_head_norm_quantize_decode(
-        x_hc, pre_mix, attn_norm_weight, x_norm, num_tokens, zero_padding=False,
+    proj_payload, proj_scales, x_ready = hc_head_norm_qkv_decode(
+        x_hc, pre_mix, attn_norm_weight, x_norm, wq_a_scale, num_tokens, zero_padding=False,
     )
     qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)

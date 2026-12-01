@@ -15,6 +15,10 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     __package__ = "models.deepseek_v4_1_flash_a3"
 
+if __name__ == "__main__":
+    from .checkpoint_format import configure_cli
+    configure_cli(sys.argv[1:])
+
 import math
 
 import pypto.language as pl
@@ -432,7 +436,7 @@ class HostEngram:
         return torch.cat(hashes, dim=-1) + self.offsets.unsqueeze(1)
 
     def lookup(self, token_ids, capacity, start_pos=0, *, request_id=0):
-        """Read current rows and group-32 FP32 scales into [2, capacity, 6144] BF16.
+        """Read current rows and group-32 scales into [2, capacity, 6144] BF16.
 
         Tables stay in host checkpoint files; only selected rows are read.
         Unused token rows are zero-padded.

@@ -347,7 +347,7 @@ def validate_layers(runtime, programs, arguments, names, ranks, weights, engram,
                 expected[target] = 49152
                 record["concentrated_receiver_passed"] = totals[:, 1].tolist() == expected
                 record["passed"] &= record["concentrated_receiver_passed"]
-                bias = weights.checkpoint.tensor("layers.0.ffn.gate.bias")
+                bias = weights.checkpoint.tensor("layers.0.ffn.gate.bias").float()
                 for rank in range(16):
                     runtime.copy_to(ranks[0][rank]["correction_bias"].data_ptr, bias.data_ptr(),
                                     bias.numel() * bias.element_size(), worker_id=rank)

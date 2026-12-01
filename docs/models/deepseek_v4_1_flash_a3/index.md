@@ -2,7 +2,8 @@
 
 Generation uses separate 40-layer Prefill and Decode graphs on 16 A3 devices
 (DP4/TP4/EP16). Both use resident W8A8 weights and the same paged history.
-Prefill supports six attention modes. Decode has separate encoder and decoder
+ModelScope 1017 W8A8 exports also support BF16 Q-A/KV projections and E8M0
+Engram scales, selected from checkpoint metadata. Prefill supports six attention modes. Decode has separate encoder and decoder
 schedules. Packed sessions accept multiple live requests per DP group and
 preserve each request's cache between dispatches.
 

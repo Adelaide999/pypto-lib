@@ -21,7 +21,6 @@ with it.
 """
 
 import pypto.language as pl
-from .activation_quant import quantize_projection_activation
 import pypto.language.distributed as pld
 import torch
 
@@ -31,7 +30,7 @@ from .config import (
     WINDOW_CACHE_GROUP,
 )
 from .dsl_types import (
-    B_DYN, CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN, ORI_BLOCKS_DYN, T_DYN, TABLE_DYN, Q_START_DYN,
+    QA_KV_DTYPE, B_DYN, CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN, ORI_BLOCKS_DYN, T_DYN, TABLE_DYN, Q_START_DYN,
     STATE_BLOCKS_DYN, SP_T_DYN,
 )
 from .compressor import STATE_WIDTH, c2a_compressor_project, c2a_compressor_pool_state, c2a_compressor_publish
@@ -43,7 +42,7 @@ from .o_proj import (
 from .hc import prefill_sp_post
 from .rmsnorm import rms_norm_tiled
 from .rope import ROPE_ROWS_DYN, materialize_rope_rows
-from .qkv_proj_rope import q_proj_rope, kv_proj_rope
+from .qkv_proj_rope import prepare_qkv_input, q_proj_rope, kv_proj_rope
 from .sparse_attention import PACKED_KEY_TILE, attend_packed, prefill_publish_window
 from .prefill_indexer import prefill_indexer, publish_c2a_index_key
 
@@ -70,12 +69,12 @@ INDEX_TOPK = M.index_topk
 @pl.jit.inline(auto_scope=False)
 def prefill_c2a_full_attention(
     x: pl.Tensor[[T_DYN, D], pl.BF16],
-    wq_a: pl.Tensor[[D, Q_LORA], pl.INT8, pl.NZ],
+    wq_a: pl.Tensor[[D, Q_LORA], QA_KV_DTYPE, pl.NZ],
     wq_a_scale: pl.Tensor[[1, Q_LORA], pl.FP32, pl.ND],
     q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.INT8, pl.NZ],
     wq_b_scale: pl.Tensor[[1, LOCAL_H * HEAD_DIM], pl.FP32, pl.ND],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.INT8, pl.NZ],
+    wkv: pl.Tensor[[D, HEAD_DIM], QA_KV_DTYPE, pl.NZ],
     wkv_scale: pl.Tensor[[1, HEAD_DIM], pl.FP32, pl.ND],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
@@ -135,7 +134,7 @@ def prefill_c2a_full_attention(
     query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     window_kv = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
     kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    proj_payload, proj_scales = quantize_projection_activation(x, num_tokens, D, True, True)
+    proj_payload, proj_scales = prepare_qkv_input(x, wq_a_scale, num_tokens)
     _, query, qb_payload, qb_scales = q_proj_rope(
         proj_payload, proj_scales,
         wq_a, wq_a_scale, q_norm_weight,
@@ -201,12 +200,12 @@ def prefill_c2a_full_sp(
     hc_attn_scale: pl.Tensor[[3], pl.FP32],
     hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[D], pl.BF16],
-    wq_a: pl.Tensor[[D, Q_LORA], pl.INT8, pl.NZ],
+    wq_a: pl.Tensor[[D, Q_LORA], QA_KV_DTYPE, pl.NZ],
     wq_a_scale: pl.Tensor[[1, Q_LORA], pl.FP32, pl.ND],
     q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.INT8, pl.NZ],
     wq_b_scale: pl.Tensor[[1, LOCAL_H * HEAD_DIM], pl.FP32, pl.ND],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.INT8, pl.NZ],
+    wkv: pl.Tensor[[D, HEAD_DIM], QA_KV_DTYPE, pl.NZ],
     wkv_scale: pl.Tensor[[1, HEAD_DIM], pl.FP32, pl.ND],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
@@ -407,12 +406,12 @@ def l2_prefill_c2a_full(
     hc_attn_scale: pl.Tensor[[3], pl.FP32],
     hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[D], pl.BF16],
-    wq_a: pl.Tensor[[D, Q_LORA], pl.INT8, pl.NZ],
+    wq_a: pl.Tensor[[D, Q_LORA], QA_KV_DTYPE, pl.NZ],
     wq_a_scale: pl.Tensor[[1, Q_LORA], pl.FP32, pl.ND],
     q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.INT8, pl.NZ],
     wq_b_scale: pl.Tensor[[1, LOCAL_H * HEAD_DIM], pl.FP32, pl.ND],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.INT8, pl.NZ],
+    wkv: pl.Tensor[[D, HEAD_DIM], QA_KV_DTYPE, pl.NZ],
     wkv_scale: pl.Tensor[[1, HEAD_DIM], pl.FP32, pl.ND],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
@@ -504,12 +503,12 @@ def l3_prefill_c2a_full(
     hc_attn_scale: pl.Tensor[[RANKS_DYN, 3], pl.FP32],
     hc_attn_base: pl.Tensor[[RANKS_DYN, MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[RANKS_DYN, D], pl.BF16],
-    wq_a: pl.Tensor[[RANKS_DYN, D, Q_LORA], pl.INT8, pl.NZ],
+    wq_a: pl.Tensor[[RANKS_DYN, D, Q_LORA], QA_KV_DTYPE, pl.NZ],
     wq_a_scale: pl.Tensor[[RANKS_DYN, 1, Q_LORA], pl.FP32],
     q_norm_weight: pl.Tensor[[RANKS_DYN, Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[RANKS_DYN, Q_LORA, LOCAL_H * HEAD_DIM], pl.INT8, pl.NZ],
     wq_b_scale: pl.Tensor[[RANKS_DYN, 1, LOCAL_H * HEAD_DIM], pl.FP32],
-    wkv: pl.Tensor[[RANKS_DYN, D, HEAD_DIM], pl.INT8, pl.NZ],
+    wkv: pl.Tensor[[RANKS_DYN, D, HEAD_DIM], QA_KV_DTYPE, pl.NZ],
     wkv_scale: pl.Tensor[[RANKS_DYN, 1, HEAD_DIM], pl.FP32],
     kv_norm_weight: pl.Tensor[[RANKS_DYN, HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[RANKS_DYN, LOCAL_H], pl.FP32],

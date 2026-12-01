@@ -9,6 +9,10 @@
 """Serving contract for packed A3 requests."""
 
 import ctypes
+import json
+import struct
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -17,7 +21,8 @@ import torch
 from models.deepseek_v4_1_flash_a3 import config as c
 from models.deepseek_v4_1_flash_a3.host import prepare_prefill_inputs
 from models.deepseek_v4_1_flash_a3.packed import PackedSession
-from models.deepseek_v4_1_flash_a3.weights import ENGRAM_K
+from models.deepseek_v4_1_flash_a3.checkpoint_format import AttentionFormat
+from models.deepseek_v4_1_flash_a3.weights import ENGRAM_K, Checkpoint, forward_weight_layouts
 
 
 @pytest.mark.parametrize("finish_b", [True, False])
@@ -95,3 +100,85 @@ def test_packed_prefill_returns_completed_requests_and_expires_released_handles(
     assert completed[replacement].tolist() == [0, 44, 0]
     if not finish_b:
         assert completed[b].tolist() == [2, 24, 22]
+
+
+def test_mixed_projection_layouts_and_metadata():
+    config = {"quantization_config": {"quant_method": "ascend"},
+              "text_config": {"num_hidden_layers": 2, "rms_norm_eps": 1e-20}}
+    description = {"model_quant_type": "W8A8_DYNAMIC"}
+    for layer in range(2):
+        for name in ("wq_a", "wkv"):
+            description[f"layers.{layer}.attn.{name}.weight"] = "FLOAT"
+    precision = AttentionFormat.from_metadata(config, description)
+    assert precision == AttentionFormat("BF16", 1e-20)
+    layouts = forward_weight_layouts(attention_format=precision)
+    for name in ("wq_a", "wkv"):
+        shape, dtype = layouts[name]
+        assert shape[-2:] == (16, 16) and dtype == torch.bfloat16
+    assert layouts["wq_b"][0][-2:] == (16, 32)
+    assert layouts["wq_b"][1] == torch.int8
+    description["layers.1.attn.wkv.weight"] = "W8A8_DYNAMIC"
+    with pytest.raises(ValueError, match="inconsistent Q-A/KV"):
+        AttentionFormat.from_metadata(config, description)
+
+
+def test_e8m0_selected_rows_match_float32_encoding(tmp_path):
+    name = "layers.1.engram.embed.scale"
+    header = json.dumps({name: {"dtype": "F8_E8M0", "shape": [3, 2], "data_offsets": [0, 6]}}).encode()
+    header += b" " * (-len(header) % 8)
+    shard = tmp_path / "scale.safetensors"
+    shard.write_bytes(struct.pack("<Q", len(header)) + header + bytes([0, 1, 126, 127, 254, 255]))
+    checkpoint = Checkpoint.__new__(Checkpoint)
+    checkpoint.root = tmp_path
+    checkpoint.weight_map = {name: shard.name}
+    checkpoint._headers = {}
+    checkpoint._row_tables = {}
+    expected = torch.tensor([[2.**-127, 2.**-126], [0.5, 1.0], [2.**127, float("nan")]])
+    rows = torch.tensor([[2, 0], [0, 1]])
+    torch.testing.assert_close(checkpoint.tensor_rows(name, rows), expected[rows], rtol=0, atol=0, equal_nan=True)
+    torch.testing.assert_close(checkpoint.tensor(name), expected, rtol=0, atol=0, equal_nan=True)
+
+
+def test_graph_reuse_checks_projection_precision(tmp_path):
+    from models.deepseek_v4_1_flash_a3.driver import load_manifest, manifest
+
+    precision = AttentionFormat("BF16", 1e-20)
+    info = manifest("prefill", 16, 256, attention_format=precision)
+    (tmp_path / "a3_manifest.json").write_text(json.dumps(info))
+    assert load_manifest(tmp_path, mode="prefill", attention_format=precision) == info
+    with pytest.raises(ValueError, match="incompatible qa_kv_dtype"):
+        load_manifest(tmp_path, mode="prefill", attention_format=AttentionFormat())
+    with pytest.raises(ValueError, match="incompatible rms_norm_eps"):
+        load_manifest(tmp_path, mode="prefill", attention_format=AttentionFormat("BF16", 1e-6))
+
+
+def test_checkpoint_selection_binds_forward_abis_before_import(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({
+        "quantization_config": {"quant_method": "ascend"},
+        "text_config": {"num_hidden_layers": 1, "rms_norm_eps": 1e-20},
+    }))
+    (tmp_path / "quant_model_description.json").write_text(json.dumps({
+        "model_quant_type": "W8A8_DYNAMIC",
+        "layers.0.attn.wq_a.weight": "FLOAT", "layers.0.attn.wkv.weight": "FLOAT",
+    }))
+    script = """
+import importlib, sys, torch
+from models.deepseek_v4_1_flash_a3.checkpoint_format import configure
+configure(sys.argv[1])
+from models.deepseek_v4_1_flash_a3 import config as C
+from models.deepseek_v4_1_flash_a3.driver import build_specs
+assert C.ATTENTION_FORMAT.input_dtype == 'BF16'
+assert C.FLASH.rms_norm_eps == 1e-20
+for phase in ('prefill', 'decode'):
+    module = importlib.import_module('models.deepseek_v4_1_flash_a3.' + phase + '_fwd')
+    specs = build_specs(getattr(module, 'l3_' + phase + '_fwd'), mode=phase, capacity=16)
+    specs = {spec.name: spec for spec in specs}
+    for name in ('wq_a', 'wkv'):
+        assert specs[name].dtype == torch.bfloat16
+        assert specs[name].shape[-2:] == [16, 16]
+    assert specs['wq_b'].dtype == torch.int8
+configure(sys.argv[1])
+"""
+    result = subprocess.run([sys.executable, "-c", script, str(tmp_path)],
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr

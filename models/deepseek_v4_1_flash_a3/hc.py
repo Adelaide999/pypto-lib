@@ -24,7 +24,7 @@ import torch.nn.functional as F
 from .activation_quant import (
     DECODE_QUANT_REDUCE_TILE, _checkpoint_codes, _quantize_projection_activation_into,
 )
-from .config import FLASH as M
+from .config import BF16_QA_KV, FLASH as M
 from .dsl_types import SP_T_DYN, T_DYN
 
 
@@ -1211,6 +1211,28 @@ def hc_head_norm_quantize_decode(
     return payload, scale, ready
 
 
+@pl.jit.inline(auto_scope=False)
+def _int8_head_norm_qkv_decode(
+    x_hc: pl.Tensor, pre_mix: pl.Tensor, norm_weight: pl.Tensor, output: pl.Tensor,
+    scale_slot: pl.Tensor, num_tokens: pl.Scalar[pl.INT32], zero_padding: pl.constexpr,
+):
+    return hc_head_norm_quantize_decode(x_hc, pre_mix, norm_weight, output, num_tokens, zero_padding)
+
+
+@pl.jit.inline(auto_scope=False)
+def _bf16_head_norm_qkv_decode(
+    x_hc: pl.Tensor, pre_mix: pl.Tensor, norm_weight: pl.Tensor, output: pl.Tensor,
+    scale_slot: pl.Tensor, num_tokens: pl.Scalar[pl.INT32], zero_padding: pl.constexpr,
+):
+    ready = hc_head_norm_adaptive(x_hc, pre_mix, norm_weight, output, num_tokens)
+    if zero_padding:
+        zero_bf16_padding(output, num_tokens)
+    return output, scale_slot, ready
+
+
+hc_head_norm_qkv_decode = _bf16_head_norm_qkv_decode if BF16_QA_KV else _int8_head_norm_qkv_decode
+
+
 @pl.jit.inline
 def hc_ffn_decode_mixes(
     x_hc: pl.Tensor,
@@ -1657,7 +1679,9 @@ def prefill_sp_post(
     tiles = tokens * HC_MULT
     workers = pl.min(pl.min(tiles, PREFILL_POST_WORKERS), pl.system.available_aiv_count())
     for worker in pl.spmd(workers, name_hint="sp_mhc_post"):
-        for block in pl.pipeline(worker, tiles, workers, stage=2):
+        begin = worker * tiles // workers
+        end = (worker + 1) * tiles // workers
+        for block in pl.pipeline(begin, end, stage=2):
             row = block // HC_MULT
             out_h = block % HC_MULT
             for col in pl.pipeline(0, D, PREFILL_POST_D_TILE, stage=2):
@@ -1666,7 +1690,6 @@ def prefill_sp_post(
                     hidden = pl.cast(
                         sublayer[row:row + 1, col:col + PREFILL_POST_D_TILE], pl.FP32
                     )
-                    value = pl.mul(hidden, pl.read(post_mix, [row, out_h]))
                     for in_h in pl.unroll(HC_MULT):
                         lane = residual_flat[
                             row:row + 1,
@@ -1676,6 +1699,7 @@ def prefill_sp_post(
                             value,
                             pl.mul(lane, pl.read(mix_flat, [row, in_h * HC_MULT + out_h])),
                         )
+                    value = pl.add(value, pl.mul(hidden, pl.read(post_mix, [row, out_h])))
                 output_flat[
                     row:row + 1,
                     out_h * D + col:out_h * D + col + PREFILL_POST_D_TILE,
@@ -2094,6 +2118,36 @@ def golden_l2_hc_post_collapse(tensors):
     tensors["collapsed"][:] = golden_hc_collapse(tensors["output"], tensors["incoming"]).bfloat16()
 
 
+@pl.jit(auto_scope=False)
+def l2_prefill_sp_post(
+    sublayer: pl.Tensor[[8, D], pl.BF16],
+    residual: pl.Tensor[[8, HC_MULT, D], pl.FP32],
+    post_mix: pl.Tensor[[8, HC_MULT], pl.FP32],
+    residual_mix: pl.Tensor[[8, HC_MULT, HC_MULT], pl.FP32],
+    output: pl.Out[pl.Tensor[[8, HC_MULT, D], pl.FP32]],
+    next_pre_mix: pl.InOut[pl.Tensor[[8, HC_MULT], pl.FP32]],
+):
+    """Validate a TP slab with three active rows and five padded rows."""
+    prefill_sp_post(sublayer, residual, post_mix, residual_mix, output, next_pre_mix, 1, 11)
+    return output, next_pre_mix
+
+
+def build_l2_prefill_sp_post_specs(batch=8, sequence=1):
+    """Build the fixed partial-slab fixture with nonzero next-layer mixes."""
+    from golden import TensorSpec
+
+    return build_l2_hc_post_specs(8, 1) + [
+        TensorSpec("next_pre_mix", [8, HC_MULT], torch.float32, init_value=1.0),
+    ]
+
+
+def golden_l2_prefill_sp_post(tensors):
+    """Mix active residual rows and clear both outputs in the padded tail."""
+    golden_l2_hc_post(tensors)
+    tensors["output"][3:].zero_()
+    tensors["next_pre_mix"][3:].zero_()
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -2107,7 +2161,7 @@ if __name__ == "__main__":
     parser.add_argument("--sequence", type=int, default=1)
     parser.add_argument(
         "--op",
-        choices=["pre", "post", "head", "decode_pre", "decode_pre_common", "decode_post", "decode_post_collapse", "all"],
+        choices=["pre", "post", "head", "decode_pre", "decode_pre_common", "decode_post", "decode_post_collapse", "prefill_sp_post", "all"],
         default="all",
     )
     parser.add_argument("--compile-only", action="store_true")
@@ -2127,6 +2181,7 @@ if __name__ == "__main__":
         ("decode_post", l2_hc_post_decode, build_l2_hc_post_specs, golden_l2_hc_post),
         ("decode_post_collapse", l2_hc_post_collapse, build_l2_hc_post_collapse_specs, golden_l2_hc_post_collapse),
     ]
+    cases.append(("prefill_sp_post", l2_prefill_sp_post, build_l2_prefill_sp_post_specs, golden_l2_prefill_sp_post))
     failures = []
     for name, fn, build_specs, golden_fn in cases:
         if args.op != "all" and args.op != name:
@@ -2141,6 +2196,9 @@ if __name__ == "__main__":
             compare_fn["output"] = ratio_allclose(atol=1e-4, rtol=1.0 / 128)
         elif name in ("post", "decode_post"):
             compare_fn = {"output": ratio_allclose(atol=1e-6, rtol=1e-5)}
+        elif name == "prefill_sp_post":
+            compare_fn = {"output": ratio_allclose(atol=1e-6, rtol=1e-5),
+                          "next_pre_mix": ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=0.0)}
         elif name == "decode_post_collapse":
             compare_fn = {
                 "output": ratio_allclose(atol=1e-6, rtol=1e-5),

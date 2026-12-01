@@ -15,6 +15,10 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     __package__ = "models.deepseek_v4_1_flash_a3"
 
+if __name__ == "__main__":
+    from .checkpoint_format import configure_cli
+    configure_cli(sys.argv[1:])
+
 import pypto.language as pl
 import torch
 

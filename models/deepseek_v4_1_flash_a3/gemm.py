@@ -658,6 +658,79 @@ def golden_dynamic_int8(source, weight, scale):
     return (product.float() * activation_scale * scale.float().reshape(1, -1)).bfloat16()
 
 
+NZ_WEIGHT_K = pl.dynamic("NZ_WEIGHT_K")
+NZ_WEIGHT_N = pl.dynamic("NZ_WEIGHT_N")
+
+
+def make_gemm_bf16_native(*, k_subtile, weight_k=NZ_WEIGHT_K, weight_n=NZ_WEIGHT_N):
+    @pl.jit.inline(auto_scope=False)
+    def gemm_bf16_native(
+        source: pl.Tensor,
+        weight: pl.Tensor[[weight_k, weight_n], pl.BF16, pl.NZ],
+        output: pl.Tensor,
+        num_tokens: pl.Scalar[pl.INT32],
+        width: pl.constexpr,
+        output_width: pl.constexpr,
+        n_tile: pl.constexpr,
+        k_tile: pl.constexpr,
+        workers: pl.constexpr,
+        name_hint: pl.constexpr,
+        source_col: pl.Scalar[pl.INT32],
+        output_col: pl.Scalar[pl.INT32],
+        row_tile: pl.constexpr,
+        stages: pl.constexpr,
+        weight_offset: pl.constexpr,
+    ):
+        """Project BF16 activations against packed Cube weights."""
+        col_blocks = output_width // n_tile
+        row_blocks = (num_tokens + row_tile - 1) // row_tile
+        worker_limit = pl.min(workers, pl.system.available_cluster_count())
+        task_workers = pl.max(1, pl.min(row_blocks * col_blocks, worker_limit))
+        with pl.spmd(task_workers, name_hint=name_hint):
+            worker = pl.tile.get_block_idx()
+            if col_blocks == 4:
+                inverse = 1
+            else:
+                inverse = 5
+            for panel in pl.range(0, col_blocks):
+                col = panel * n_tile
+                first_row = (worker + task_workers - (panel * row_blocks) % task_workers) % task_workers
+                row_step = task_workers
+                if k_subtile > 0 and num_tokens >= 768 and task_workers == 24:
+                    # With 24 workers, the 4 or 20 output panels recur every six row tiles.
+                    first_row = row_blocks
+                    if worker % 4 == panel % 4:
+                        first_row = (((worker + 24 - panel) % 24) // 4 * inverse) % 6
+                    row_step = 6
+                for block in pl.range(first_row, row_blocks, row_step):
+                    row = block * row_tile
+                    rows = pl.max(0, pl.min(row_tile, num_tokens - row))
+                    cube_seed = pl.tile.create([row_tile, n_tile], dtype=pl.FP32, target_memory=pl.MemorySpace.Acc, compact=True)
+                    cube_acc = pl.set_validshape(cube_seed, rows, n_tile)
+                    for k in pl.pipeline(0, width, k_tile, stage=stages):
+                        if k_subtile > 0:
+                            a = pl.load(source, [row, source_col + k], [row_tile, k_tile],
+                                        valid_shape=[rows, k_tile], target_memory=pl.Mem.Mat)
+                            b = pl.load(weight, [k + weight_offset, col], [k_tile, n_tile], target_memory=pl.Mem.Mat)
+                            for inner in pl.pipeline(0, k_tile, k_subtile, stage=2):
+                                af = pl.tile.slice(a, [row_tile, k_subtile], [0, inner])
+                                bf = pl.tile.slice(b, [k_subtile, n_tile], [inner, 0])
+                                cube_acc = pl.matmul_acc(cube_acc, af, bf, init_cond=(k + inner == 0))
+                        else:
+                            cube_a = pl.load(source, [row, source_col + k], [row_tile, k_tile], valid_shape=[rows, k_tile])
+                            cube_w = pl.load(weight, [k + weight_offset, col], [k_tile, n_tile], target_memory=pl.MemorySpace.Mat)
+                            cube_acc = pl.matmul_acc(cube_acc, cube_a, cube_w, init_cond=(k == 0))
+                    cube_value = pl.set_validshape(cube_acc, rows, n_tile)
+                    output = pl.store(cube_value, [row, output_col + col], output)
+        return output
+
+    return gemm_bf16_native
+
+
+gemm_bf16_native = make_gemm_bf16_native(k_subtile=0)
+prefill_bf16_native = make_gemm_bf16_native(k_subtile=PREFILL_BF16_K_SUBTILE)
+
+
 def make_gemm_bf16_to_bf16(*, columns_first, k_subtile=0):
     @pl.jit.inline(auto_scope=False)
     def gemm_bf16_to_bf16(
@@ -766,6 +839,28 @@ def make_projection_validation(width):
     return validate_projection
 
 
+def make_bf16_projection_validation(width):
+    project = make_gemm_bf16_native(k_subtile=0, weight_k=width, weight_n=128)
+
+    @pl.jit(auto_scope=False)
+    def validate_bf16_projection(
+        source: pl.Tensor[[32, width], pl.BF16],
+        weight: pl.Tensor[[width, 128], pl.BF16, pl.NZ],
+        output: pl.Out[pl.Tensor[[32, 128], pl.BF16]],
+    ):
+        project(source, weight, output, 32, width, 128, 128, 256, 24, "validate_bf16_projection", 0, 0, 16, 2, 0)
+        return output
+
+    return validate_bf16_projection
+
+
+def golden_bf16_projection(tensors):
+    from .weights import unpack_bf16_nz
+
+    weight = unpack_bf16_nz(tensors["weight"])
+    tensors["output"].copy_(tensors["source"].float() @ weight.float())
+
+
 def golden_projection(tensors):
     """Validate activation codes, FP32 factors and independently accumulated INT64 products."""
     value = tensors["source"].float()
@@ -817,7 +912,7 @@ if __name__ == "__main__":
     stems = ["synthetic"]
     weights = None
     if args.checkpoint is not None:
-        from .weights import Checkpoint, ResidentWeights
+        from .weights import Checkpoint, ResidentWeights, pack_bf16_nz
 
         weights = ResidentWeights(Checkpoint(args.checkpoint))
         stems = ["layers.0.attn.wq_a", "layers.0.attn.wq_b", "layers.0.attn.wkv",
@@ -834,27 +929,34 @@ if __name__ == "__main__":
         else:
             weight, scales = weights.projection(stem)
             columns = torch.cat((torch.arange(64), torch.arange(weight.shape[1] - 64, weight.shape[1])))
-            weight, scales = weight[:, columns].contiguous(), scales[:, columns].contiguous()
+            weight = weight[:, columns].contiguous()
+            if scales is not None:
+                scales = scales[:, columns].contiguous()
         width = weight.shape[0]
         source = torch.randn(32, width, generator=generator).bfloat16()
         source[0].zero_()
         source[1].zero_()
         source[1, :6] = torch.tensor([254., 127., 125., -127., -125., -254.]).bfloat16()
         print(f"A3_PROJECTION {stem} K={width}", flush=True)
-        specs = [
-            TensorSpec("source", [32, width], torch.bfloat16, init_value=source),
-            TensorSpec("weight", [width, 128], torch.int8, init_value=weight),
-            TensorSpec("scale", [1, 128], torch.float32, init_value=scales),
-            TensorSpec("output", [32, 128], torch.bfloat16),
-            TensorSpec("quantized", [32, width], torch.int8),
-            TensorSpec("activation_scale", [32, 1], torch.float32),
-        ]
+        specs = [TensorSpec("source", [32, width], torch.bfloat16, init_value=source)]
+        if weight.dtype == torch.bfloat16:
+            specs.extend([TensorSpec("weight", [width, 128], torch.bfloat16, init_value=pack_bf16_nz(weight)),
+                          TensorSpec("output", [32, 128], torch.bfloat16)])
+            entry, golden = make_bf16_projection_validation(width), golden_bf16_projection
+            checks = {"output": ratio_allclose(atol=1e-3, rtol=0.008, max_error_ratio=0.0)}
+        else:
+            specs.extend([
+                TensorSpec("weight", [width, 128], torch.int8, init_value=weight),
+                TensorSpec("scale", [1, 128], torch.float32, init_value=scales),
+                TensorSpec("output", [32, 128], torch.bfloat16),
+                TensorSpec("quantized", [32, width], torch.int8),
+                TensorSpec("activation_scale", [32, 1], torch.float32),
+            ])
+            entry, golden = make_projection_validation(width), golden_projection
+            checks = {name: ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=0.0)
+                      for name in ("output", "quantized", "activation_scale")}
         result = run(
-            fn=make_projection_validation(width),
-            specs=specs,
-            golden_fn=golden_projection,
-            compare_fn={name: ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=0.0)
-                        for name in ("output", "quantized", "activation_scale")},
+            fn=entry, specs=specs, golden_fn=golden, compare_fn=checks,
             config={"backend_type": args.platform, "execution_mode": args.sim, "device_id": args.device},
             compile_only=args.compile_only,
         )

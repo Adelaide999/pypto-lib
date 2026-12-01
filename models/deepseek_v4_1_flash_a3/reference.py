@@ -15,6 +15,10 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     __package__ = "models.deepseek_v4_1_flash_a3"
 
+if __name__ == "__main__":
+    from .checkpoint_format import configure_cli
+    configure_cli(sys.argv[1:])
+
 import argparse
 import hashlib
 import json
@@ -127,8 +131,11 @@ class W8A8Reference:
         return self.checkpoint.tensor(name)
 
     def linear(self, value, stem):
+        original = self.tensor(stem + ".weight")
+        if original.dtype == torch.bfloat16 and stem.endswith((".attn.wq_a", ".attn.wkv")):
+            return F.linear(value.float(), original.float()).bfloat16()
         payload, factor = quantize_token(value)
-        weight = self.tensor(stem + ".weight").t().contiguous()
+        weight = original.t().contiguous()
         offset = self.tensor(stem + ".weight_offset")
         if bool(offset.count_nonzero()):
             raise ValueError("reference requires symmetric checkpoint offsets")

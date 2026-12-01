@@ -10,6 +10,10 @@
 
 import pypto.language as pl
 
+from .config import BF16_QA_KV
+
+QA_KV_DTYPE = pl.BF16 if BF16_QA_KV else pl.INT8
+
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("V41_T_DYN")

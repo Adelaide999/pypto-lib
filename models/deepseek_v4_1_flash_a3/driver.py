@@ -80,7 +80,8 @@ def build_specs(function, *, mode, capacity, history_capacity=HISTORY_CAPACITY, 
             shape = list(engram_wkv_nz_shape(ranks * layers))
         elif name in ("wq_a", "wq_b", "wkv", "shared_w13", "shared_w2"):
             ranks, layers, rows, columns = shape
-            shape = list(projection_int8_nz_shape(ranks * layers, rows, columns))
+            nz_shape = bf16_nz_shape if dtype_map[dtype_name] == torch.bfloat16 else projection_int8_nz_shape
+            shape = list(nz_shape(ranks * layers, rows, columns))
         elif name in ('wo_a', 'wo_b'):
             ranks, matrices, rows, columns = shape
             shape = list(bf16_nz_shape(ranks * matrices, rows, columns))
@@ -88,7 +89,8 @@ def build_specs(function, *, mode, capacity, history_capacity=HISTORY_CAPACITY, 
     return specs
 
 
-def manifest(mode, capacity, history_capacity=HISTORY_CAPACITY, *, slab_rows=64, request_slots=1):
+def manifest(mode, capacity, history_capacity=HISTORY_CAPACITY, *, slab_rows=64, request_slots=1,
+             attention_format=C.ATTENTION_FORMAT):
     """Version the shared weight, cache and quantization ABI."""
     root = Path(__file__).parent
     pending = ["prefill_fwd", "decode_fwd", "driver"]
@@ -109,10 +111,11 @@ def manifest(mode, capacity, history_capacity=HISTORY_CAPACITY, *, slab_rows=64,
     return {"format": "deepseek-v41-a3-artifact-v1", "platform": "a2a3", "mode": mode,
             "topology": TOPOLOGY, "moe_slab_rows": slab_rows, "capacity": capacity, "history_capacity": history_capacity,
             "request_slots_per_dp": request_slots, "weight_layout": C.WEIGHT_LAYOUT_VERSION, "cache_layout": C.CACHE_LAYOUT_VERSION,
-            "quantization": "W8A8_DYNAMIC", "sources": sources}
+            "quantization": "W8A8_DYNAMIC", "qa_kv_dtype": attention_format.input_dtype,
+            "rms_norm_eps": attention_format.rms_norm_eps, "sources": sources}
 
 
-def load_manifest(directory, *, mode, capacity=None, request_slots=1):
+def load_manifest(directory, *, mode, capacity=None, request_slots=1, attention_format=C.ATTENTION_FORMAT):
     """Reject artifacts from a different topology, dtype ABI or source snapshot."""
     path = Path(directory) / "a3_manifest.json"
     if not path.is_file():
@@ -125,7 +128,7 @@ def load_manifest(directory, *, mode, capacity=None, request_slots=1):
     if slab_rows not in supported_slabs:
         raise ValueError(f"artifact {path} has incompatible MoE slab geometry")
     expected = manifest(mode, actual["capacity"] if capacity is None else capacity, actual["history_capacity"],
-                        slab_rows=slab_rows, request_slots=request_slots)
+                        slab_rows=slab_rows, request_slots=request_slots, attention_format=attention_format)
     for key, value in expected.items():
         if actual.get(key) != value:
             raise ValueError(f"artifact {path} has incompatible {key}")
@@ -133,12 +136,14 @@ def load_manifest(directory, *, mode, capacity=None, request_slots=1):
 
 
 def compile_generation_graphs(prefill_dir, decode_dir, *, devices, context, prefill_capacity,
-                              prefill_slab_rows, decode_capacity=16, request_slots=1):
+                              prefill_slab_rows, decode_capacity=16, request_slots=1, checkpoint=None):
     """Compile each phase in its own process with the matching runtime ABI."""
     for phase, directory in (("prefill", prefill_dir), ("decode", decode_dir)):
         cmd = [sys.executable, str(Path(__file__).with_name(f"{phase}_fwd.py")), "--compile-only", "--prepare-windows",
                "--output", str(directory), "--context-capacity", str(context), "--devices", devices,
                "--request-slots-per-dp", str(request_slots)]
+        if checkpoint is not None:
+            cmd.extend(("--checkpoint", str(checkpoint)))
         if phase == "prefill":
             cmd.extend(("--capacity", str(prefill_capacity), "--prefill-moe-slab-rows", str(prefill_slab_rows)))
         else:
@@ -278,7 +283,7 @@ def main(function, *, mode, capacity, slab_rows=None, argv=None):
         context = args.context_capacity or (16384 if app_request else HISTORY_CAPACITY)
         prefill_capacity = args.capacity or ((args.chunk_size + 15) // 16 * 16)
         compile_generation_graphs(
-            args.runtime_dir, args.decode_runtime_dir, devices=args.devices, context=context,
+            args.runtime_dir, args.decode_runtime_dir, devices=args.devices, context=context, checkpoint=args.checkpoint,
             prefill_capacity=prefill_capacity, decode_capacity=args.decode_capacity or 16,
             prefill_slab_rows=args.prefill_moe_slab_rows or default_prefill_slab_rows(prefill_capacity),
         )

@@ -10,12 +10,11 @@
 
 
 import pypto.language as pl
-from .activation_quant import quantize_projection_activation
 import pypto.language.distributed as pld
 from .sparse_attention import attend_shared_cache_direct, decode_shared_cache_after_publish, prefill_publish_window
 from .config import WINDOW_CACHE_GROUP, FLASH as M, TP_SIZE
-from .dsl_types import ORI_BLOCKS_DYN, T_DYN
-from .qkv_proj_rope import q_proj_rope, kv_proj_rope
+from .dsl_types import QA_KV_DTYPE, ORI_BLOCKS_DYN, T_DYN
+from .qkv_proj_rope import prepare_qkv_input, q_proj_rope, kv_proj_rope
 from .o_proj import prefill_o_proj_nz as o_proj
 
 
@@ -35,12 +34,12 @@ O_GROUP_IN = M.num_attention_heads * M.head_dim // M.o_groups
 @pl.jit.inline(auto_scope=False)
 def prefill_swa_attention(
     x: pl.Tensor[[T_DYN, D], pl.BF16],
-    wq_a: pl.Tensor[[D, Q_LORA], pl.INT8, pl.NZ],
+    wq_a: pl.Tensor[[D, Q_LORA], QA_KV_DTYPE, pl.NZ],
     wq_a_scale: pl.Tensor[[1, Q_LORA], pl.FP32, pl.ND],
     q_norm_weight: pl.Tensor[[Q_LORA], pl.BF16],
     wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.INT8, pl.NZ],
     wq_b_scale: pl.Tensor[[1, LOCAL_H * HEAD_DIM], pl.FP32, pl.ND],
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.INT8, pl.NZ],
+    wkv: pl.Tensor[[D, HEAD_DIM], QA_KV_DTYPE, pl.NZ],
     wkv_scale: pl.Tensor[[1, HEAD_DIM], pl.FP32, pl.ND],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
@@ -71,7 +70,7 @@ def prefill_swa_attention(
         for row in pl.range(worker, num_tokens, begin_workers):
             kv_projection[row : row + 1, :] = pl.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
     kv = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    kv_input_payload, kv_input_scales = quantize_projection_activation(x, num_tokens, D, True, True)
+    kv_input_payload, kv_input_scales = prepare_qkv_input(x, wq_a_scale, num_tokens)
     kv_proj_rope(
         kv_input_payload, kv_input_scales,
         wkv, wkv_scale, kv_norm_weight,

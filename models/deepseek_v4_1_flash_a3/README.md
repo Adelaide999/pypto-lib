@@ -27,12 +27,19 @@ From the repository root, compile into fresh directories. Prefill capacity
 must be a multiple of 16 in 16..8192. Both phases need the same history
 capacity, including reserved output positions.
 
+Pass `--checkpoint` when compiling ModelScope 1017 W8A8 exports. Their Q-A
+and KV projections use BF16 weights and the checkpoint RMSNorm epsilon;
+Q-B and expert projections remain INT8. Engram tables accept FP32 or E8M0
+scales. The artifact manifest records the selected precision and rejects a
+mismatched checkpoint. Recompile both graphs when changing checkpoint format.
+Without a checkpoint, standalone compilation retains the original INT8 ABI.
+
 ```bash
 model=models.deepseek_v4_1_flash_a3
-python -m "$model.prefill_fwd" --compile-only --capacity 128 \
-  --context-capacity 256 --output "$GRAPH_DIR/prefill"
-python -m "$model.decode_fwd" --compile-only \
-  --context-capacity 256 --output "$GRAPH_DIR/decode"
+python -m "$model.prefill_fwd" --compile-only --checkpoint "$CHECKPOINT" --capacity 128 \
+  --context-capacity 256 --prepare-windows --output "$GRAPH_DIR/prefill"
+python -m "$model.decode_fwd" --compile-only --checkpoint "$CHECKPOINT" \
+  --decode-capacity 16 --context-capacity 256 --prepare-windows --output "$GRAPH_DIR/decode"
 ```
 
 Run generation in a 16-device allocation. The driver checks the artifact
@@ -88,6 +95,10 @@ on every rank.
 Use `packed.open_packed_session` with a matched graph pair, the resident
 checkpoint weights and HostEngram. One worker thread owns the session.
 The caller chooses the phase, DP owners and request set for each dispatch.
+For ModelScope exports, call `checkpoint_format.configure(checkpoint_path)`
+before importing `config`, `driver`, or model kernels. The executable
+forward, generation, and reference entries select the format automatically
+from `--checkpoint`.
 
 ```python
 a = session.admit("a", dp=0, prompt_length=3)

@@ -8,6 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """DeepSeek-V4.1-Flash model, deployment, parallel, and shared shape configuration."""
 
+from . import checkpoint_format
+
 from dataclasses import dataclass
 from typing import Literal, Optional, Tuple
 
@@ -175,6 +177,9 @@ class DeepSeekV41Config:
             raise ValueError("candidate_source_layer_id must share the compressed cache it filters")
 
 
+ATTENTION_FORMAT = checkpoint_format.current()
+BF16_QA_KV = ATTENTION_FORMAT.input_dtype == "BF16"
+
 FLASH = DeepSeekV41Config(
     name="deepseek_v4_1_flash_a3",
     vocab_size=129280,
@@ -188,7 +193,7 @@ FLASH = DeepSeekV41Config(
     o_lora_rank=1024,
     o_groups=8,
     sliding_window=128,
-    rms_norm_eps=1e-6,
+    rms_norm_eps=ATTENTION_FORMAT.rms_norm_eps,
     max_position_embeddings=1048576,
     rope_theta=10000.0,
     compress_rope_theta=160000.0,

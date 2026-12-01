@@ -17,6 +17,8 @@ if not __package__:
 
 
 def main(argv=None):
+    from .checkpoint_format import configure_cli
+    configure_cli(sys.argv[1:] if argv is None else argv)
     from .driver import main as run
 
     return run(None, mode="prefill", capacity=None, argv=argv)

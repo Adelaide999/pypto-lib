@@ -15,6 +15,10 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     __package__ = "models.deepseek_v4_1_flash_a3"
 
+if __name__ == "__main__":
+    from .checkpoint_format import configure_cli
+    configure_cli(sys.argv[1:])
+
 import hashlib
 import json
 import math
@@ -22,12 +26,20 @@ import struct
 
 import torch
 
-from .config import FLASH as M, EP_SIZE, N_LOCAL_EXPERTS, TP_SIZE, WEIGHT_LAYOUT_VERSION
+from .checkpoint_format import AttentionFormat
+from .config import ATTENTION_FORMAT, FLASH as M, EP_SIZE, N_LOCAL_EXPERTS, TP_SIZE, WEIGHT_LAYOUT_VERSION
 from .config import SHARED_NZ_PANEL, SWA_LAYER_COUNT
 
 ENGRAM_K = (M.engram_max_ngram_size - 1) * M.engram_n_heads * M.engram_head_dim
 KV_OUT = (M.hc_mult + 1) * M.hidden_size
-_DTYPES = {"F32": torch.float32, "BF16": torch.bfloat16, "I8": torch.int8}
+_DTYPES = {"F32": torch.float32, "BF16": torch.bfloat16, "I8": torch.int8, "F8_E8M0": torch.uint8}
+
+
+def _decode_storage(value, storage_dtype):
+    if storage_dtype == "F8_E8M0":
+        # OCP E8M0 has bias 127 and reserves 0xff for NaN.
+        return torch.exp2(value.float() - 127).masked_fill_(value == 255, float("nan"))
+    return value
 
 
 def bf16_nz_shape(matrix_count, rows, columns):
@@ -77,12 +89,9 @@ class Checkpoint:
     """Read requested original checkpoint tensors and selected embedding rows."""
 
     def __init__(self, root: str | Path):
-        self.root = Path(root).resolve()
+        self.root = Path(root).expanduser().resolve()
         config = json.loads(self._path("config.json").read_text())
         text = config["text_config"]
-        quant = config.get("quantization_config", {})
-        if quant.get("quant_method") != "ascend" or quant.get("model_quant_type") != "W8A8_DYNAMIC":
-            raise ValueError("checkpoint must use symmetric W8A8_DYNAMIC quantization")
         required = {
             "hidden_size": M.hidden_size,
             "num_hidden_layers": M.num_hidden_layers,
@@ -110,12 +119,21 @@ class Checkpoint:
         if config.get("engram_rotation_config") != expected_rotation:
             raise ValueError("unsupported Engram key/value basis contract")
         description = json.loads(self._path("quant_model_description.json").read_text())
+        self.attention_format = AttentionFormat.from_metadata(config, description)
         rotation = description["optional"]["quarot"]["rotation_map"]["global_rotation"]
         if rotation != "optional/quarot.safetensors":
             raise ValueError("unsupported global rotation payload location")
         self.weight_map["global_rotation"] = rotation
         self._headers = {}
         self._row_tables = {}
+        for layer in range(M.num_hidden_layers):
+            for name in ("wq_a", "wkv"):
+                stem = f"layers.{layer}.attn.{name}"
+                if self.descriptor(stem + ".weight")["dtype"] != self.attention_format.input_dtype:
+                    raise ValueError(f"checkpoint description disagrees with tensor dtype: {stem}")
+                for suffix in (".weight_scale", ".weight_offset"):
+                    if ((stem + suffix) in self.weight_map) != (self.attention_format.input_dtype == "I8"):
+                        raise ValueError(f"invalid quantization metadata for {stem}{suffix}")
 
     def _path(self, name):
         path = (self.root / name).resolve()
@@ -144,7 +162,7 @@ class Checkpoint:
             payload = bytearray(file.read(expected_bytes))
         if len(payload) != expected_bytes:
             raise ValueError(f"truncated safetensors payload for {name}")
-        return torch.frombuffer(payload, dtype=dtype).reshape(shape)
+        return _decode_storage(torch.frombuffer(payload, dtype=dtype).reshape(shape), entry["dtype"])
 
     def tensor_rows(self, name: str, rows: torch.Tensor) -> torch.Tensor:
         """Read selected table rows without loading the complete tensor."""
@@ -171,12 +189,12 @@ class Checkpoint:
                 raise ValueError(f"invalid safetensors range for {name}")
             data = torch.from_file(str(path), shared=False, size=file_bytes, dtype=torch.uint8)
             table = data.narrow(0, 8 + header_size + start, end - start).reshape(shape[0], row_bytes)
-            self._row_tables[name] = (table, dtype, shape[1])
-        table, dtype, width = self._row_tables[name]
+            self._row_tables[name] = (table, entry["dtype"], shape[1])
+        table, storage_dtype, width = self._row_tables[name]
         if bool(((ids < 0) | (ids >= table.shape[0])).any()):
             raise ValueError(f"invalid table rows for {name}")
         selected = table.index_select(0, ids)
-        return selected.view(dtype).reshape(*rows.shape, width)
+        return _decode_storage(selected.view(_DTYPES[storage_dtype]).reshape(*rows.shape, width), storage_dtype)
 
     def descriptor(self, name):
         """Read shape and dtype metadata without materializing a tensor."""
@@ -193,10 +211,12 @@ class Checkpoint:
         """Read and validate the checkpoint's orthogonal 32-dimensional rotation blocks."""
         relative = self.weight_map["global_rotation"]
         path = self._path(relative)
-        manifest = json.loads(self._path("aurora_export_manifest.json").read_text())
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        if digest != manifest["files"][relative]["sha256"]:
-            raise ValueError("global rotation payload does not match the checkpoint manifest")
+        manifest_path = self._path("aurora_export_manifest.json")
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text())
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            if digest != manifest["files"][relative]["sha256"]:
+                raise ValueError("global rotation payload does not match the checkpoint manifest")
         rotation = self.tensor("global_rotation")
         if rotation.dtype != torch.float32 or rotation.shape != (M.hidden_size, M.hidden_size):
             raise ValueError("global rotation must be a hidden-size FP32 square matrix")
@@ -207,18 +227,22 @@ class Checkpoint:
         if int(torch.count_nonzero(rotation)) != int(torch.count_nonzero(blocks)):
             raise ValueError("A3 requires the checkpoint's block-diagonal 32-dimensional global rotation")
         gram = blocks @ blocks.transpose(-1, -2)
-        if not bool(torch.isfinite(blocks).all()) or not torch.allclose(gram, torch.eye(32), atol=1e-6, rtol=0):
+        # The 1017 exporter stores rounded rotation coefficients in its FP32 payload.
+        tolerance = 3e-4 if self.attention_format.input_dtype == "BF16" else 1e-6
+        if not torch.allclose(gram, torch.eye(32), atol=tolerance, rtol=0):
             raise ValueError("checkpoint global rotation blocks are not orthogonal")
         return blocks
 
     @property
     def identity(self):
-        names = ("config.json", "quant_model_weights.safetensors.index.json", "aurora_export_manifest.json",
-                 "quant_model_description.json", self.weight_map["global_rotation"])
+        names = ["config.json", "quant_model_weights.safetensors.index.json",
+                 "quant_model_description.json", self.weight_map["global_rotation"]]
+        if self._path("aurora_export_manifest.json").is_file():
+            names.append("aurora_export_manifest.json")
         return {name: hashlib.sha256(self._path(name).read_bytes()).hexdigest() for name in names}
 
 
-def forward_weight_layouts(local_experts=N_LOCAL_EXPERTS):
+def forward_weight_layouts(local_experts=N_LOCAL_EXPERTS, *, attention_format=ATTENTION_FORMAT):
     """Return the shared prefill/decode ABI for one A3 rank."""
     if local_experts != 24:
         raise ValueError("EP16 requires 24 complete experts per rank")
@@ -269,13 +293,17 @@ def forward_weight_layouts(local_experts=N_LOCAL_EXPERTS):
     }
     for name, shape in projections.items():
         matrices, input_width, output_width = shape
-        if name in ("wq_a", "wq_b", "wkv", "shared_w2"):
+        dtype = torch.int8
+        if name in ("wq_a", "wkv") and attention_format.input_dtype == "BF16":
+            bank_shape = bf16_nz_shape(matrices, input_width, output_width)
+            dtype = torch.bfloat16
+        elif name in ("wq_a", "wq_b", "wkv", "shared_w2"):
             bank_shape = projection_int8_nz_shape(matrices, input_width, output_width)
         elif name.startswith("routed_"):
             bank_shape = (matrices, output_width, input_width)
         else:
             bank_shape = shape
-        result[name] = (bank_shape, torch.int8)
+        result[name] = (bank_shape, dtype)
         result[name + "_scale"] = ((matrices, output_width), torch.float32)
 
     result["shared_w13"] = (projection_int8_nz_shape(layers, d, 2 * inter), torch.int8)
@@ -296,7 +324,7 @@ class ResidentWeights:
         ("ffn_norm_weight", "ffn_norm.weight"), ("gate_weight", "ffn.gate.weight"),
         ("correction_bias", "ffn.gate.bias"),
     )
-    int8_projections = (
+    input_projections = (
         ("wq_a", "attn.wq_a"), ("wq_b", "attn.wq_b"), ("wkv", "attn.wkv"),
         ("shared_w2", "ffn.shared_experts.w2"),
     )
@@ -307,7 +335,7 @@ class ResidentWeights:
         self.checkpoint = checkpoint
         self.ranks = ep_size
         self.local_experts = N_LOCAL_EXPERTS
-        self.tensor_layouts = forward_weight_layouts()
+        self.tensor_layouts = forward_weight_layouts(attention_format=checkpoint.attention_format)
 
     @property
     def bytes_per_rank(self):
@@ -332,8 +360,16 @@ class ResidentWeights:
         return result
 
     def projection(self, stem, *, output_slice=None, input_slice=None, output_major=False):
-        """Read a symmetric INT8 matrix and preserve the FP32 scale of each output channel."""
+        """Read a projection in its checkpoint dtype. BF16 inputs have no scales."""
         weight = self.checkpoint.tensor(stem + ".weight")
+        if self.checkpoint.attention_format.input_dtype == "BF16" and stem.endswith((".attn.wq_a", ".attn.wkv")):
+            if weight.dtype != torch.bfloat16 or weight.ndim != 2:
+                raise ValueError(f"expected a BF16 attention input projection: {stem}")
+            if output_slice is not None:
+                weight = weight[output_slice]
+            if input_slice is not None:
+                weight = weight[:, input_slice]
+            return (weight if output_major else weight.t()).contiguous(), None
         scale = self.checkpoint.tensor(stem + ".weight_scale")
         offset = self.checkpoint.tensor(stem + ".weight_offset")
         if weight.dtype != torch.int8 or weight.ndim != 2:
@@ -376,13 +412,14 @@ class ResidentWeights:
             raise ValueError("resident weight layers must be in [0, 40)")
         heads, groups = M.num_attention_heads // TP_SIZE, M.o_groups // TP_SIZE
         for layer in selected_layers:
-            for target, suffix in self.int8_projections:
+            for target, suffix in self.input_projections:
                 output_slice = slice(lane * heads * M.head_dim, (lane + 1) * heads * M.head_dim) if target == "wq_b" else None
                 weight, scale = self.projection(f"layers.{layer}.{suffix}", output_slice=output_slice)
-                if target in ("wq_a", "wq_b", "wkv", "shared_w2"):
-                    weight = pack_projection_int8_nz(weight)
-                copy(target, weight, layer, total_layers)
-                copy(target + "_scale", scale, layer, total_layers)
+                if scale is None:
+                    copy(target, pack_bf16_nz(weight), layer, total_layers)
+                else:
+                    copy(target, pack_projection_int8_nz(weight), layer, total_layers)
+                    copy(target + "_scale", scale, layer, total_layers)
             shared = f"layers.{layer}.ffn.shared_experts"
             gate, gate_scale = self.projection(shared + ".w1", output_major=True)
             up, up_scale = self.projection(shared + ".w3", output_major=True)
@@ -393,7 +430,7 @@ class ResidentWeights:
                 value = checkpoint.tensor(f"layers.{layer}.{suffix}")
                 if target == "attn_sink":
                     value = value[lane * heads:(lane + 1) * heads]
-                elif target == "gate_weight":
+                if target in ("attn_sink", "correction_bias", "gate_weight") and value.dtype in (torch.bfloat16, torch.float32):
                     value = value.float()
                 copy(target, value, layer, total_layers)
             wo_a = checkpoint.tensor(f"layers.{layer}.attn.wo_a.weight")
@@ -478,8 +515,10 @@ def audit_checkpoint(weights):
                     raise ValueError(f"Q-B payload reconstruction mismatch: {stem}")
                 if not torch.equal(torch.cat([shard[1] for shard in shards], 1), scale):
                     raise ValueError(f"Q-B scale reconstruction mismatch: {stem}")
-            checks.append({"name": stem, "shape": list(weight.shape), "scale_shape": list(scale.shape),
-                           "status": "pass"})
+            if scale is None and not torch.equal(weight.t(), checkpoint.tensor(stem + ".weight")):
+                raise ValueError(f"BF16 projection reconstruction mismatch: {stem}")
+            checks.append({"name": stem, "shape": list(weight.shape), "dtype": str(weight.dtype),
+                           "scale_shape": list(scale.shape) if scale is not None else None, "status": "pass"})
         for suffix in ("attn.wo_a.weight", "attn.wo_b.weight"):
             name = f"layers.{layer}.{suffix}"
             weight = checkpoint.tensor(name)

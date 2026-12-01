@@ -278,7 +278,8 @@ def open_packed_session(args, devices, weights, engram, memory, report, *, reque
     from .driver import load_manifest
     from .generation import open_resident_graphs
 
-    manifests = [load_manifest(path, mode=phase, capacity=capacity, request_slots=request_slots)
+    manifests = [load_manifest(path, mode=phase, capacity=capacity, request_slots=request_slots,
+                               attention_format=weights.checkpoint.attention_format)
                  for path, phase, capacity in ((args.runtime_dir, "prefill", args.capacity),
                                                (args.decode_runtime_dir, "decode", args.decode_capacity))]
     if any(m["history_capacity"] != args.context_capacity for m in manifests):
