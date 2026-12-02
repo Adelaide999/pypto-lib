@@ -20,7 +20,7 @@ if __name__ == "__main__":
     configure_cli(sys.argv[1:])
 
 from .activation_quant import quantize_projection_activation
-from .gemm import gemm_bf16_to_bf16, gemm_int8, prefill_gemm_int8_tiled
+from .gemm import bf16_ordered_accumulate, gemm_bf16_to_bf16, gemm_int8, prefill_gemm_int8_tiled
 
 import torch
 
@@ -33,7 +33,7 @@ from .indexer_common import (
     index_pool_block_capacity,
 )
 INDEX_POOL_SCORE_DYN = pl.dynamic("A3_INDEX_POOL_SCORE_DYN")
-from .quant import decode_fp4, decode_scale
+from .quant import decode_scale, fp4_bf16_bits
 
 from .config import INDEX_CACHE_GROUP, FLASH as M
 from .dsl_types import INDEX_BLOCKS_DYN, INDEX_POOL_BLOCKS_DYN, T_DYN
@@ -63,14 +63,28 @@ rotate_index_query = make_pipelined_rope(
 )
 
 INDEX_SCORE_SCALE = INDEX_DIM ** -0.5 * INDEX_H ** -0.5
+# Keep the reference FP32 panel boundaries for values at BF16 rounding midpoints.
+INDEX_WEIGHT_K_TILE = 352
+INDEX_WEIGHT_ROWS = 64
+INDEX_WEIGHT_PANELS = (D + INDEX_WEIGHT_K_TILE - 1) // INDEX_WEIGHT_K_TILE
+INDEX_WEIGHT_TAIL = (D - (INDEX_WEIGHT_PANELS - 2) * INDEX_WEIGHT_K_TILE) // 2
+INDEX_WEIGHT_LANES = 16
+INDEX_WEIGHT_FRONT = INDEX_WEIGHT_PANELS - 2
+INDEX_WEIGHT_PACKED_K = INDEX_WEIGHT_K_TILE * INDEX_WEIGHT_LANES
+INDEX_WEIGHT_PACKED_N = INDEX_H * INDEX_WEIGHT_LANES
+INDEX_WEIGHT_CUBE_M = 128
+INDEX_WEIGHT_CUBE_N = 256
+INDEX_WEIGHT_CUBE_K = 256
 INDEX_MAX_LOGITS_BYTES = 64 * 1024 * 1024
 TOPK_LEAF = 8192
 TOPK_PAIR_WIDTH = 2 * INDEX_TOPK
 TOPK_GROUP_LEAVES = 2
 TOPK_ORDER_BITS = 14
 TOPK_ORDER_WIDTH = 1 << TOPK_ORDER_BITS
+TOPK_KEY_BIAS = (1 << 23) + TOPK_ORDER_WIDTH - 1
 IDX_SCALES = INDEX_DIM // 32
 IDX_PACKED = INDEX_DIM // 2
+TOPK_SHORT_LEAF = 1024
 LEAF = 2048
 SORT_FLOOR = -3.0e38
 
@@ -81,6 +95,19 @@ INDEX_PROJ_K_TILE = 256
 INDEX_POOL_QUERY_TILE = 128
 INDEX_SCORE_WORKERS = 24
 INDEX_SCORE_QUERY_TILE = 2
+INDEX_SCORE_SHARED_QUERIES = 4
+INDEX_BAND_TILE = 16384
+INDEX_STREAM_KEYS = INDEX_BAND_TILE
+# Four queries share a key tile. Four full groups per Cube core amortize band
+# orchestration while the two FP32 score buffers stay below 64 MiB.
+INDEX_STREAM_QUERIES = INDEX_SCORE_WORKERS * INDEX_SCORE_SHARED_QUERIES * 4
+INDEX_REQUEST_TILE = 32
+# Bound the resident query and projection scratch independently of the history width.
+INDEX_RESIDENT_QUERY_ROWS = 8192
+INDEX_PACKED_CHUNK_ROWS = 768
+INDEX_PACKED_BAND_ROWS = INDEX_STREAM_QUERIES
+INDEX_PACKED_SCORE_BANKS = 4
+INDEX_MAX_QUERY_CHUNKS = (INDEX_RESIDENT_QUERY_ROWS + INDEX_PACKED_BAND_ROWS - 1) // INDEX_PACKED_BAND_ROWS
 
 
 CANDIDATE_SCORE_TILE = 1024
@@ -88,6 +115,8 @@ CANDIDATE_DIRECT_ROWS_TILE = 8
 CANDIDATE_MAX_LEAVES = (M.max_position_embeddings // CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_LEAF_TILE + 1
 INDEX_SCORE_POSITIONS_DYN = pl.dynamic("V41_INDEX_SCORE_POSITIONS_DYN")
 INDEX_WEIGHT_ROWS_DYN = pl.dynamic("A3_INDEX_WEIGHT_ROWS_DYN")
+INDEX_BLOCK_SCORE_ROWS_DYN = pl.dynamic("A3_INDEX_BLOCK_SCORE_ROWS_DYN")
+INDEX_BLOCK_SCORE_COLS_DYN = pl.dynamic("A3_INDEX_BLOCK_SCORE_COLS_DYN")
 
 
 @pl.jit.inline
@@ -349,11 +378,12 @@ def _publish_all_candidate_blocks(
     num_tokens: pl.Scalar[pl.INT32],
     positions: pl.Scalar[pl.INDEX],
     ready: pl.Scalar[pl.TASK_ID],
+    first: pl.Scalar[pl.INDEX],
 ):
     """Publish a contiguous logical pool when every visible block fits."""
     tokens = pl.tensor.dim(lengths, 0)
     capacity = pl.tensor.dim(block_ids, 1)
-    blocks = (tokens + CANDIDATE_DIRECT_ROWS_TILE - 1) // CANDIDATE_DIRECT_ROWS_TILE
+    blocks = (num_tokens + CANDIDATE_DIRECT_ROWS_TILE - 1) // CANDIDATE_DIRECT_ROWS_TILE
     workers = pl.min(pl.system.available_aiv_count(), blocks)
     length_rows = pl.reshape(lengths, [1, tokens])
     count_rows = pl.reshape(counts, [1, tokens])
@@ -361,24 +391,134 @@ def _publish_all_candidate_blocks(
     entry_deps[0] = ready
     with pl.spmd(workers, name_hint="c1a_pool_all_blocks", deps=[entry_deps[0]]) as pool_ready:
         worker = pl.tile.get_block_idx()
-        lanes = pl.tile.arange(0, [1, CANDIDATE_TOPK_BLOCKS], dtype=pl.INT32)
-        float_lanes = pl.cast(lanes, pl.FP32)
+        flat_lanes = pl.tile.arange(0, [1, CANDIDATE_DIRECT_ROWS_TILE * 1024], dtype=pl.INT32)
+        lane_ids = pl.sub(flat_lanes, pl.shls(pl.shrs(flat_lanes, 10), 10))
+        indices = pl.reshape(lane_ids, [CANDIDATE_DIRECT_ROWS_TILE, 1024])
         for block in pl.range(worker, blocks, workers):
             begin = block * CANDIDATE_DIRECT_ROWS_TILE
-            rows = pl.min(CANDIDATE_DIRECT_ROWS_TILE, tokens - begin)
+            rows = pl.min(CANDIDATE_DIRECT_ROWS_TILE, num_tokens - begin)
             active = pl.min(rows, pl.max(0, num_tokens - begin))
-            raw = pl.load(length_rows, [0, begin], [1, CANDIDATE_DIRECT_ROWS_TILE], valid_shape=[1, active])
+            raw = pl.load(length_rows, [0, first + begin], [1, CANDIDATE_DIRECT_ROWS_TILE], valid_shape=[1, active])
             padded = pl.fillpad(raw, pad_value=pl.PadValue.zero)
             padded = pl.set_validshape(padded, 1, CANDIDATE_DIRECT_ROWS_TILE)
             visible = pl.minimum(pl.maximum(padded, 0), pl.cast(positions, pl.INT32))
             sizes = pl.shrs(pl.add(visible, CANDIDATE_BLOCK_SIZE - 1), CANDIDATE_BLOCK_SHIFT)
-            for row in pl.range(rows):
-                count = pl.tile.read(sizes, [0, row])
-                keep = pl.tile.cmps(float_lanes, pl.cast(count, pl.FP32), cmp_type=2)
-                selected = pl.tile.select(keep, lanes, -1)
-                pl.store(pl.set_validshape(selected, 1, capacity), [begin + row, 0], block_ids)
-            pl.store(pl.set_validshape(sizes, 1, rows), [0, begin], count_rows)
+            limits = pl.reshape(pl.cast(sizes, pl.FP32), [CANDIDATE_DIRECT_ROWS_TILE, 1])
+            for col in pl.range(0, capacity, 1024):
+                cols = pl.min(1024, capacity - col)
+                if col * CANDIDATE_BLOCK_SIZE >= positions:
+                    # The entire tile is padding, including in a reused output buffer.
+                    empty = pl.tile.full([CANDIDATE_DIRECT_ROWS_TILE, 1024], dtype=pl.INT32, value=-1)
+                    pl.store(pl.set_validshape(empty, rows, cols), [first + begin, col], block_ids)
+                else:
+                    logical = pl.add(indices, pl.cast(col, pl.INT32))
+                    diff = pl.row_expand_sub(pl.cast(logical, pl.FP32), limits)
+                    keep = pl.tile.cmps(diff, 0.0, cmp_type=2)
+                    selected = pl.tile.select(keep, logical, -1)
+                    pl.store(pl.set_validshape(selected, rows, cols), [first + begin, col], block_ids)
+            pl.store(pl.set_validshape(sizes, 1, rows), [0, first + begin], count_rows)
     return pool_ready
+
+
+@pl.jit.inline(auto_scope=False)
+def _score_candidate_blocks(
+    index_scores: pl.Tensor[[T_DYN, INDEX_SCORE_POSITIONS_DYN], pl.FP32],
+    compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
+    block_scores: pl.Tensor[[INDEX_BLOCK_SCORE_ROWS_DYN, INDEX_BLOCK_SCORE_COLS_DYN], pl.FP32],
+    num_tokens: pl.Scalar[pl.INT32],
+    positions: pl.Scalar[pl.INDEX],
+    position_base: pl.Scalar[pl.INDEX],
+    scores_ready: pl.Scalar[pl.TASK_ID],
+):
+    """Reduce a score band into logical block maxima."""
+    tokens = pl.tensor.dim(index_scores, 0)
+    band_width = pl.min(pl.tensor.dim(index_scores, 1), positions - position_base)
+    block_count = (band_width + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE
+    score_tiles = (block_count + CANDIDATE_SCORE_TILE - 1) // CANDIDATE_SCORE_TILE
+    active_tokens = pl.min(pl.max(pl.cast(num_tokens, pl.INDEX), 0), tokens)
+    # Dispatch one guarded work item for an empty batch.
+    score_task_tokens = pl.max(active_tokens, pl.cast(1, pl.INDEX))
+    score_task_tiles = pl.max(score_tiles, pl.cast(1, pl.INDEX))
+
+    score_work = score_task_tokens * score_task_tiles
+    score_workers = pl.max(1, pl.min(score_work, pl.system.available_aiv_count()))
+    with pl.spmd(
+        score_workers,
+        name_hint="c1a_pool_block_scores",
+        deps=[scores_ready],
+    ) as score_tid:
+        score_worker = pl.tile.get_block_idx()
+        for work in pl.range(score_worker, score_work, score_workers):
+            token = work // score_task_tiles
+            score_tile = work % score_task_tiles
+            if token < active_tokens and score_tile < score_tiles:
+                visible = pl.min(pl.max(pl.read(compressed_lens, [token]), 0), positions)
+                position_offset = score_tile * CANDIDATE_SCORE_TILE * CANDIDATE_BLOCK_SIZE
+                position_begin = position_base + position_offset
+                if visible > position_begin:
+                    block_begin = position_begin // CANDIDATE_BLOCK_SIZE
+                    cols = pl.min(CANDIDATE_SCORE_TILE * CANDIDATE_BLOCK_SIZE, band_width - position_offset)
+                    cols = pl.min(cols, visible - position_begin)
+                    valid_blocks = (cols + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE
+                    raw = pl.load(index_scores, [token, position_offset],
+                                  [1, CANDIDATE_SCORE_TILE * CANDIDATE_BLOCK_SIZE], valid_shape=[1, cols])
+                    padded = pl.tile.fillpad(raw, pad_value=pl.PadValue.min)
+                    grouped = pl.reshape(padded, [CANDIDATE_SCORE_TILE, CANDIDATE_BLOCK_SIZE])
+                    reduce_tmp = pl.create_tile([CANDIDATE_SCORE_TILE, CANDIDATE_BLOCK_SIZE], dtype=pl.FP32)
+                    maxima = pl.reshape(pl.row_max(grouped, tmp_tile=reduce_tmp), [1, CANDIDATE_SCORE_TILE])
+                    last_block = (visible - 1) // CANDIDATE_BLOCK_SIZE
+                    if last_block >= block_begin and last_block < block_begin + valid_blocks:
+                        pl.tile.write(maxima, [0, last_block - block_begin], 1e30)
+                    maxima = pl.tile.set_validshape(maxima, 1, valid_blocks)
+                    pl.store(maxima, [token, block_begin], block_scores)
+    return score_tid
+
+
+@pl.jit.inline(auto_scope=False)
+def _select_candidate_blocks(
+    block_scores: pl.Tensor[[INDEX_BLOCK_SCORE_ROWS_DYN, INDEX_BLOCK_SCORE_COLS_DYN], pl.FP32],
+    compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
+    pool_block_ids: pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32],
+    pool_block_counts: pl.Tensor[[T_DYN], pl.INT32],
+    num_tokens: pl.Scalar[pl.INT32],
+    positions: pl.Scalar[pl.INDEX],
+    score_tid: pl.Scalar[pl.TASK_ID],
+):
+    """Select and publish the highest-scoring logical blocks."""
+    tokens = pl.tensor.dim(block_scores, 0)
+    capacity = pl.tensor.dim(pool_block_ids, 1)
+    active_tokens = pl.min(pl.max(pl.cast(num_tokens, pl.INDEX), 0), tokens)
+    arena = pl.create_tensor([tokens * CANDIDATE_MAX_LEAVES, CANDIDATE_PAIR_WIDTH], dtype=pl.FP32)
+    select_tiles = tokens
+    select_workers = pl.max(1, pl.min(select_tiles, pl.system.available_aiv_count()))
+    with pl.spmd(select_workers, name_hint="c1a_pool_block_select", deps=[score_tid]) as pool_tid:
+        select_worker = pl.tile.get_block_idx()
+        for token in pl.range(select_worker, select_tiles, select_workers):
+            sorted_ids = pl.tile.full([1, CANDIDATE_TOPK_BLOCKS], dtype=pl.INT32, value=-1)
+            if token < active_tokens:
+                visible = pl.min(pl.max(pl.read(compressed_lens, [token]), 0), positions)
+                sorted_ids = rank_candidate_blocks(block_scores, arena, token, visible, capacity, CANDIDATE_MAX_LEAVES)
+            # Publish the sorted prefix and -1 padding as one aligned pool row.
+            pl.store(pl.tile.set_validshape(sorted_ids, 1, capacity), [token, 0], pool_block_ids)
+    return _publish_pool_counts(compressed_lens, pool_block_counts, tokens, num_tokens, positions, capacity, pool_tid)
+
+
+@pl.jit.inline(auto_scope=False)
+def _publish_pool_counts(
+    compressed_lens: pl.Tensor, pool_block_counts: pl.Tensor, tokens: pl.Scalar[pl.INDEX],
+    active_tokens: pl.Scalar[pl.INT32], positions: pl.Scalar[pl.INDEX], capacity: pl.Scalar[pl.INDEX],
+    pool_tid: pl.Scalar[pl.TASK_ID],
+):
+    """Publish cache-line-sharing counts from one worker after the ID rows."""
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="c1a_pool_count_publish", deps=[pool_tid]) as counts_tid:
+        for publish_token in pl.range(tokens):
+            published_count = pl.cast(0, pl.INT32)
+            if publish_token < active_tokens:
+                publish_visible = pl.min(pl.max(pl.read(compressed_lens, [publish_token]), 0), positions)
+                publish_blocks = (publish_visible + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE
+                published_count = pl.cast(pl.min(pl.min(publish_blocks, CANDIDATE_TOPK_BLOCKS), capacity), pl.INT32)
+            pl.write(pool_block_counts, [publish_token], published_count)
+    return counts_tid
 
 
 @pl.jit.inline(auto_scope=False)
@@ -393,76 +533,13 @@ def select_candidate_block_pool(
     """Publish sorted logical candidate block IDs and per-query counts."""
     tokens = pl.tensor.dim(index_scores, 0)
     positions = pl.tensor.dim(index_scores, 1)
-    capacity = pl.tensor.dim(pool_block_ids, 1)
     block_count = (positions + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE
-    padded_block_count = (block_count + CANDIDATE_LEAF_TILE - 1) // CANDIDATE_LEAF_TILE * CANDIDATE_LEAF_TILE
-    score_tiles = (block_count + CANDIDATE_SCORE_TILE - 1) // CANDIDATE_SCORE_TILE
-    block_scores = pl.create_tensor([tokens, padded_block_count], dtype=pl.FP32)
-    active_tokens = pl.cast(num_tokens, pl.INDEX)
-    if active_tokens < 0:
-        active_tokens = pl.cast(0, pl.INDEX)
-    if active_tokens > tokens:
-        active_tokens = pl.cast(tokens, pl.INDEX)
-    # Dispatch one guarded work item for an empty batch.
-    score_task_tokens = pl.max(active_tokens, pl.cast(1, pl.INDEX))
-    score_task_tiles = pl.max(score_tiles, pl.cast(1, pl.INDEX))
-
-    score_tiles = score_task_tokens * score_task_tiles
-    score_workers = pl.max(1, pl.min(score_tiles, pl.system.available_aiv_count()))
-    with pl.spmd(
-        score_workers,
-        name_hint="c1a_pool_block_scores",
-        deps=[scores_ready],
-    ) as score_tid:
-        score_worker = pl.tile.get_block_idx()
-        for work in pl.range(score_worker, score_tiles, score_workers):
-            token = work // score_task_tiles
-            score_tile = work % score_task_tiles
-            if token < active_tokens and score_tile < score_tiles:
-                block_begin = score_tile * CANDIDATE_SCORE_TILE
-                position_begin = block_begin * CANDIDATE_BLOCK_SIZE
-                valid_blocks = pl.min(CANDIDATE_SCORE_TILE, block_count - block_begin)
-                valid_positions = pl.min(CANDIDATE_SCORE_TILE * CANDIDATE_BLOCK_SIZE, positions - position_begin)
-                raw = pl.load(
-                    index_scores,
-                    [token, position_begin],
-                    [1, CANDIDATE_SCORE_TILE * CANDIDATE_BLOCK_SIZE],
-                    valid_shape=[1, valid_positions],
-                )
-                padded = pl.tile.fillpad(raw, pad_value=pl.PadValue.min)
-                grouped = pl.reshape(padded, [CANDIDATE_SCORE_TILE, CANDIDATE_BLOCK_SIZE])
-                reduce_tmp = pl.create_tile([CANDIDATE_SCORE_TILE, CANDIDATE_BLOCK_SIZE], dtype=pl.FP32)
-                maxima = pl.reshape(pl.row_max(grouped, tmp_tile=reduce_tmp), [1, CANDIDATE_SCORE_TILE])
-                visible = pl.min(pl.max(pl.read(compressed_lens, [token]), 0), positions)
-                if visible > 0:
-                    last_block = (visible - 1) // CANDIDATE_BLOCK_SIZE
-                    if last_block >= block_begin and last_block < block_begin + valid_blocks:
-                        pl.tile.write(maxima, [0, last_block - block_begin], 1e30)
-                maxima = pl.tile.set_validshape(maxima, 1, valid_blocks)
-                pl.store(maxima, [token, block_begin], block_scores)
-
-    arena = pl.create_tensor([tokens * CANDIDATE_MAX_LEAVES, CANDIDATE_PAIR_WIDTH], dtype=pl.FP32)
-    select_tiles = tokens
-    select_workers = pl.max(1, pl.min(select_tiles, pl.system.available_aiv_count()))
-    with pl.spmd(select_workers, name_hint="c1a_pool_block_select", deps=[score_tid]) as pool_tid:
-        select_worker = pl.tile.get_block_idx()
-        for token in pl.range(select_worker, select_tiles, select_workers):
-            sorted_ids = pl.tile.full([1, CANDIDATE_TOPK_BLOCKS], dtype=pl.INT32, value=-1)
-            if token < active_tokens:
-                visible = pl.min(pl.max(pl.read(compressed_lens, [token]), 0), positions)
-                sorted_ids = rank_candidate_blocks(block_scores, arena, token, visible, capacity, CANDIDATE_MAX_LEAVES)
-            # Publish the sorted prefix and -1 padding as one aligned pool row.
-            pl.store(pl.tile.set_validshape(sorted_ids, 1, capacity), [token, 0], pool_block_ids)
-    # Publish cache-line-sharing counts from one worker after the ID rows.
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="c1a_pool_count_publish", deps=[pool_tid]) as counts_tid:
-        for publish_token in pl.range(tokens):
-            published_count = pl.cast(0, pl.INT32)
-            if publish_token < active_tokens:
-                publish_visible = pl.min(pl.max(pl.read(compressed_lens, [publish_token]), 0), positions)
-                publish_blocks = (publish_visible + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE
-                published_count = pl.cast(pl.min(pl.min(publish_blocks, CANDIDATE_TOPK_BLOCKS), capacity), pl.INT32)
-            pl.write(pool_block_counts, [publish_token], published_count)
-    return counts_tid
+    padded = (block_count + CANDIDATE_LEAF_TILE - 1) // CANDIDATE_LEAF_TILE * CANDIDATE_LEAF_TILE
+    block_scores = pl.create_tensor([tokens, padded], dtype=pl.FP32)
+    score_tid = _score_candidate_blocks(index_scores, compressed_lens, block_scores, num_tokens, positions, 0, scores_ready)
+    return _select_candidate_blocks(
+        block_scores, compressed_lens, pool_block_ids, pool_block_counts, num_tokens, positions, score_tid,
+    )
 
 
 @pl.jit.inline
@@ -500,22 +577,143 @@ def _index_rope(
     return output
 
 
-@pl.jit.inline
-def project_index_weights(
+@pl.jit.inline(auto_scope=False)
+def _weight_panel(
+    x: pl.Tensor, weight: pl.Tensor, row: pl.Scalar[pl.INDEX], live: pl.Scalar[pl.INDEX],
+    start: pl.Scalar[pl.INDEX], width: pl.constexpr,
+):
+    a = pl.load(x, [row, start], [INDEX_WEIGHT_ROWS, width], valid_shape=[live, width])
+    b = pl.load(weight, [start, 0], [width, INDEX_H])
+    initial = pl.tile.full([INDEX_WEIGHT_ROWS, INDEX_H], dtype=pl.FP32, value=0.0)
+    return bf16_ordered_accumulate(initial, pl.set_validshape(a, INDEX_WEIGHT_ROWS, width), b,
+                                   INDEX_WEIGHT_ROWS, INDEX_H, width)
+
+
+@pl.jit.inline(auto_scope=False)
+def _project_index_weights_vector(
     x: pl.Tensor[[T_DYN, D], pl.BF16],
     weight: pl.Tensor[[D, INDEX_H], pl.BF16, pl.ND],
     output: pl.Tensor[[T_DYN, INDEX_H], pl.BF16],
     num_tokens: pl.Scalar[pl.INT32],
+    output_ready: pl.Scalar[pl.TASK_ID],
 ):
-    """Project unscaled BF16 per-head weights."""
-    ready = pl.system.task_dummy(deps=[])
-    _, weights_tid = gemm_bf16_to_bf16(
-        x, weight, output, num_tokens, ready,
-        width=D, output_width=INDEX_H, n_tile=INDEX_H, k_tile=512,
-        workers=24, name_hint="prefill_index_weights",
-        source_col=0, output_col=0, ordered=False, row_tile=64, stages=2,
-    )
+    """Round head weights once after a fixed-order FP32 reduction over the hidden dimension."""
+    parts = INDEX_WEIGHT_PANELS
+    tokens = pl.tensor.dim(x, 0)
+    rows = (num_tokens + INDEX_WEIGHT_ROWS - 1) // INDEX_WEIGHT_ROWS
+    partials = pl.create_tensor([parts * tokens, INDEX_H], dtype=pl.FP32)
+    jobs = rows * parts
+    workers = pl.max(1, pl.min(jobs, pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="prefill_index_weight_partials") as projected:
+        for job in pl.range(pl.tile.get_block_idx(), jobs, workers):
+            row = job // parts * INDEX_WEIGHT_ROWS
+            part = job % parts
+            live = pl.min(INDEX_WEIGHT_ROWS, num_tokens - row)
+            if part < INDEX_WEIGHT_PANELS - 2:
+                product = _weight_panel(x, weight, row, live, part * INDEX_WEIGHT_K_TILE, INDEX_WEIGHT_K_TILE)
+                pl.store(pl.set_validshape(product, live, INDEX_H), [part * tokens + row, 0], partials)
+            else:
+                tail_begin = (INDEX_WEIGHT_PANELS - 2) * INDEX_WEIGHT_K_TILE
+                start = tail_begin + (part - (INDEX_WEIGHT_PANELS - 2)) * INDEX_WEIGHT_TAIL
+                tail = _weight_panel(x, weight, row, live, start, INDEX_WEIGHT_TAIL)
+                pl.store(pl.set_validshape(tail, live, INDEX_H), [part * tokens + row, 0], partials)
+    reducers = pl.max(1, pl.min(rows, pl.system.available_aiv_count()))
+    with pl.spmd(reducers, name_hint="prefill_index_weight_sum", deps=[projected, output_ready]) as weights_tid:
+        for block in pl.range(pl.tile.get_block_idx(), rows, reducers):
+            row = block * INDEX_WEIGHT_ROWS
+            live = pl.min(INDEX_WEIGHT_ROWS, num_tokens - row)
+            total = pl.tile.full([INDEX_WEIGHT_ROWS, INDEX_H], dtype=pl.FP32, value=0.0)
+            for part in pl.range(parts):
+                value = pl.load(partials, [part * tokens + row, 0], [INDEX_WEIGHT_ROWS, INDEX_H], valid_shape=[live, INDEX_H])
+                total = pl.add(total, pl.set_validshape(value, INDEX_WEIGHT_ROWS, INDEX_H))
+            rounded = pl.cast(total, pl.BF16, mode="rint")
+            pl.store(pl.set_validshape(rounded, live, INDEX_H), [row, 0], output)
     return weights_tid
+
+
+@pl.jit.inline(auto_scope=False)
+def _pack_index_weight_operands(x: pl.Tensor, w: pl.Tensor, packed_x: pl.Tensor, packed_w: pl.Tensor,
+                                count: pl.Scalar[pl.INT32]):
+    """Place independent reference panels in the lanes of a Cube K16 group."""
+    workers = pl.max(1, pl.min(count, pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="prefill_index_weight_x_pack") as x_ready:
+        for row in pl.range(pl.tile.get_block_idx(), count, workers):
+            body = pl.load(x, [row, 0], [1, INDEX_WEIGHT_FRONT * INDEX_WEIGHT_K_TILE])
+            tail = pl.load(x, [row, INDEX_WEIGHT_FRONT * INDEX_WEIGHT_K_TILE], [1, 2 * INDEX_WEIGHT_TAIL])
+            bands = pl.tile.full([INDEX_WEIGHT_LANES, INDEX_WEIGHT_K_TILE], dtype=pl.BF16, value=0.0)
+            bands = pl.tile.assemble(bands, pl.reshape(body, [INDEX_WEIGHT_FRONT, INDEX_WEIGHT_K_TILE]), [0, 0])
+            bands = pl.tile.assemble(bands, pl.reshape(tail, [2, INDEX_WEIGHT_TAIL]), [INDEX_WEIGHT_FRONT, 0])
+            packed = pl.reshape(pl.tile.transpose(bands, 0, 1), [1, INDEX_WEIGHT_PACKED_K])
+            pl.store(packed, [row, 0], packed_x)
+    jobs = INDEX_WEIGHT_K_TILE // 16 * INDEX_WEIGHT_LANES
+    writers = pl.min(jobs, pl.system.available_aiv_count())
+    with pl.spmd(writers, name_hint="prefill_index_weight_diag_pack") as w_ready:
+        for job in pl.range(pl.tile.get_block_idx(), jobs, writers):
+            panel = job % INDEX_WEIGHT_LANES
+            begin = job // INDEX_WEIGHT_LANES * 16
+            sparse = pl.tile.full([16 * INDEX_WEIGHT_LANES, INDEX_H], dtype=pl.BF16, value=0.0)
+            if panel < INDEX_WEIGHT_FRONT or (panel < INDEX_WEIGHT_PANELS and begin < INDEX_WEIGHT_TAIL):
+                k = panel * INDEX_WEIGHT_K_TILE + begin
+                if panel >= INDEX_WEIGHT_FRONT:
+                    k = INDEX_WEIGHT_FRONT * INDEX_WEIGHT_K_TILE + (panel - INDEX_WEIGHT_FRONT) * INDEX_WEIGHT_TAIL + begin
+                dense = pl.load(w, [k, 0], [16, INDEX_H])
+                for step in pl.unroll(16):
+                    part = pl.tile.slice(dense, [1, INDEX_H], [step, 0])
+                    sparse = pl.tile.assemble(sparse, part, [step * INDEX_WEIGHT_LANES + panel, 0])
+            pl.store(sparse, [begin * INDEX_WEIGHT_LANES, panel * INDEX_H], packed_w)
+    return pl.system.task_dummy(deps=[x_ready, w_ready])
+
+
+@pl.jit.inline(auto_scope=False)
+def _project_index_weights_cube(x: pl.Tensor, weight: pl.Tensor, output: pl.Tensor,
+                                num_tokens: pl.Scalar[pl.INT32], output_ready: pl.Scalar[pl.TASK_ID]):
+    """Accumulate one BF16 product per native K16 step and per output panel."""
+    tokens = pl.tensor.dim(x, 0)
+    packed_x = pl.create_tensor([tokens, INDEX_WEIGHT_PACKED_K], dtype=pl.BF16)
+    packed_w = pl.create_tensor([INDEX_WEIGHT_PACKED_K, INDEX_WEIGHT_PACKED_N], dtype=pl.BF16)
+    partials = pl.create_tensor([tokens, INDEX_WEIGHT_PACKED_N], dtype=pl.FP32)
+    prepared = _pack_index_weight_operands(x, weight, packed_x, packed_w, num_tokens)
+    blocks = ((num_tokens + INDEX_WEIGHT_CUBE_M - 1) // INDEX_WEIGHT_CUBE_M
+              * (INDEX_WEIGHT_PACKED_N // INDEX_WEIGHT_CUBE_N))
+    workers = pl.max(1, pl.min(blocks, pl.system.available_cluster_count()))
+    with pl.spmd(workers, name_hint="prefill_index_weight_panel_cube", deps=[prepared]) as projected:
+        for block in pl.range(pl.tile.get_block_idx(), blocks, workers):
+            row = block // (INDEX_WEIGHT_PACKED_N // INDEX_WEIGHT_CUBE_N) * INDEX_WEIGHT_CUBE_M
+            col = block % (INDEX_WEIGHT_PACKED_N // INDEX_WEIGHT_CUBE_N) * INDEX_WEIGHT_CUBE_N
+            live = pl.min(INDEX_WEIGHT_CUBE_M, num_tokens - row)
+            seed = pl.create_tile([INDEX_WEIGHT_CUBE_M, INDEX_WEIGHT_CUBE_N], dtype=pl.FP32,
+                                  target_memory=pl.MemorySpace.Acc, compact=True)
+            acc = pl.set_validshape(seed, live, INDEX_WEIGHT_CUBE_N)
+            for k in pl.pipeline(0, INDEX_WEIGHT_PACKED_K, INDEX_WEIGHT_CUBE_K, stage=2):
+                a = pl.load(packed_x, [row, k], [INDEX_WEIGHT_CUBE_M, INDEX_WEIGHT_CUBE_K],
+                            valid_shape=[live, INDEX_WEIGHT_CUBE_K], target_memory=pl.MemorySpace.Mat)
+                b = pl.load(packed_w, [k, col], [INDEX_WEIGHT_CUBE_K, INDEX_WEIGHT_CUBE_N], target_memory=pl.MemorySpace.Mat)
+                acc = pl.matmul_acc(acc, a, b, init_cond=(k == 0))
+            pl.store(pl.set_validshape(acc, live, INDEX_WEIGHT_CUBE_N), [row, col], partials)
+    reducers = pl.max(1, pl.min(num_tokens, pl.system.available_aiv_count()))
+    with pl.spmd(reducers, name_hint="prefill_index_weight_panel_sum", deps=[projected, output_ready]) as completed:
+        for row in pl.range(pl.tile.get_block_idx(), num_tokens, reducers):
+            packed = pl.load(partials, [row, 0], [1, INDEX_WEIGHT_PACKED_N])
+            ordered = pl.col_sum(pl.reshape(packed, [INDEX_WEIGHT_LANES, INDEX_H]))
+            pl.store(pl.cast(ordered, pl.BF16, mode="rint"), [row, 0], output)
+    return completed
+
+
+@pl.jit.inline(auto_scope=False)
+def _project_index_weights_after(x: pl.Tensor, weight: pl.Tensor, output: pl.Tensor,
+                                 num_tokens: pl.Scalar[pl.INT32], output_ready: pl.Scalar[pl.TASK_ID]):
+    if num_tokens >= 128:
+        weights_tid = _project_index_weights_cube(x, weight, output, num_tokens, output_ready)
+    else:
+        weights_tid = _project_index_weights_vector(x, weight, output, num_tokens, output_ready)
+    return weights_tid
+
+
+@pl.jit.inline(auto_scope=False)
+def project_index_weights(x: pl.Tensor, weight: pl.Tensor, output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32]):
+    entry = pl.system.task_dummy(deps=[])
+    projected = _project_index_weights_after(x, weight, output, num_tokens, entry)
+    return projected
 
 
 @pl.jit.inline
@@ -558,8 +756,39 @@ def prepare_prefill_index_query(
     else:
         rotated = _rotate_rope(projected, projected, cos, sin, 0, num_tokens, INDEX_H, INDEX_DIM, "prefill_index_rope", False, False)
     query_tid = quantize_index_query(rotated, query, num_tokens, ready)
-    weights_tid = project_index_weights(x, weight_projection, weights, num_tokens)
+    weights_tid = _project_index_weights_after(x, weight_projection, weights, num_tokens, ready)
     return query_tid, weights_tid
+
+
+@pl.jit.inline
+def _index_fp4_pairs():
+    """Build one lookup of the two BF16 values in each signed cache byte."""
+    code = pl.cast(pl.tile.arange(-128, [1, 256], dtype=pl.INT32), pl.INT16, mode="rint")
+    low = pl.cast(pl.cast(fp4_bf16_bits(code), pl.FP32), pl.INT32, mode="rint")
+    high = pl.cast(pl.cast(fp4_bf16_bits(pl.shrs(code, 4)), pl.FP32), pl.INT32, mode="rint")
+    low_bits = pl.sub(low, pl.mul(pl.shrs(low, 31), 65536))
+    return pl.add(low_bits, pl.shls(high, 16))
+
+
+@pl.jit.inline
+def _decode_index_tile(
+    packed: pl.Tensor, scales: pl.Tensor, source_row: pl.Scalar[pl.INDEX],
+    pairs: pl.Tile[[1, 256], pl.INT32], tile_rows: pl.constexpr,
+):
+    codes = pl.load(packed, [source_row, 0], [tile_rows, INDEX_DIM // 2])
+    raw_scales = pl.load(scales, [0, source_row * IDX_SCALES], [1, tile_rows * IDX_SCALES])
+    signed = pl.reinterpret_view(codes, pl.INT8)
+    offsets = pl.add(pl.cast(signed, pl.FP16), 128.0)
+    wide = pl.cast(pl.cast(offsets, pl.FP32), pl.INT32, mode="rint")
+    indices = pl.reshape(wide, [1, tile_rows * IDX_PACKED])
+    tmp = pl.create_tile([1, tile_rows * IDX_PACKED], dtype=pl.INT32)
+    decoded = pl.tile.gather(pairs, indices, tmp)
+    magnitudes = pl.reinterpret_view(decoded, pl.BF16, shape=[tile_rows, INDEX_DIM])
+    groups = pl.reshape(pl.cast(magnitudes, pl.FP32), [tile_rows * IDX_SCALES, 32])
+    factors = pl.reshape(decode_scale(raw_scales, 1, tile_rows * IDX_SCALES), [tile_rows * IDX_SCALES, 1])
+    scaled = pl.row_expand_mul(groups, factors)
+    values = pl.reshape(pl.cast(scaled, pl.BF16, mode="rint"), [tile_rows, INDEX_DIM])
+    return values
 
 
 @pl.jit.inline(auto_scope=False)
@@ -567,91 +796,148 @@ def _decode_index_pages(
     cache: pl.Tensor,
     cache_scale: pl.Tensor,
     table: pl.Tensor,
+    decoded: pl.Tensor,
+    first: pl.Scalar[pl.INDEX],
     ready: pl.Scalar[pl.TASK_ID],
     ordered: pl.Scalar[pl.INT32],
+    request: pl.Scalar[pl.INDEX],
+    packed_pages: pl.constexpr = False,
+    packed_slots: pl.Scalar[pl.INDEX] = 0,
 ):
     """Decode FP4 keys in physical or request-local page order."""
     pages = pl.tensor.dim(cache, 0)
     cache_rows = pages * 128
-    rows = cache_rows
+    rows = pl.tensor.dim(decoded, 0)
     table_pages = pl.tensor.dim(table, 1)
-    if ordered != 0:
-        rows = (table_pages + 1) // 2 * 256
     packed = pl.reshape(cache, [cache_rows, INDEX_DIM // 2])
     scales = pl.reshape(cache_scale, [1, cache_rows * IDX_SCALES])
-    decoded = pl.create_tensor([rows, INDEX_DIM], dtype=pl.BF16)
     workers = pl.min(pl.min(32, rows // 32), pl.system.available_aiv_count())
     entry_deps = pl.array.create(1, pl.TASK_ID)
     entry_deps[0] = ready
     with pl.spmd(workers, name_hint="prefill_index_decode_pages", deps=[entry_deps[0]]) as decoded_tid:
         worker = pl.tile.get_block_idx()
+        pairs = _index_fp4_pairs()
         for panel in pl.range(worker, rows // 32, workers):
             row = panel * 32
-            source_row = row
+            source_row = first + row
             if ordered != 0:
-                logical = row // 128
+                logical = (first + row) // 128
+                owner = request
+                if packed_pages:
+                    stride = rows // packed_slots // 128
+                    owner = logical // stride
+                    logical = logical % stride
                 physical = pl.cast(0, pl.INT32)
                 if logical < table_pages:
-                    physical = pl.read(table, [0, logical])
+                    physical = pl.read(table, [owner, logical])
                 physical = pl.min(pages - 1, pl.max(physical, 0))
                 source_row = physical * 128 + row % 128
-            codes = pl.load(packed, [source_row, 0], [32, INDEX_DIM // 2])
-            raw_scales = pl.load(scales, [0, source_row * IDX_SCALES], [1, 32 * IDX_SCALES])
-            magnitudes = decode_fp4(codes, 32, INDEX_DIM)
-            groups = pl.reshape(pl.cast(magnitudes, pl.FP32), [32 * IDX_SCALES, 32])
-            factors = pl.reshape(decode_scale(raw_scales, 1, 32 * IDX_SCALES), [32 * IDX_SCALES, 1])
-            scaled = pl.row_expand_mul(groups, factors)
-            values = pl.reshape(pl.cast(scaled, pl.BF16, mode="rint"), [32, INDEX_DIM])
+            values = _decode_index_tile(packed, scales, source_row, pairs, tile_rows=32)
             pl.store(values, [row, 0], decoded)
-    return decoded, decoded_tid
+    return decoded_tid
 
 
 @pl.jit.inline(auto_scope=False)
 def _compact_pool_cache(
-    decoded_keys: pl.Tensor,
+    cache: pl.Tensor,
+    cache_scale: pl.Tensor,
     table: pl.Tensor,
     request_ids: pl.Tensor[[T_DYN], pl.INT32],
     lengths: pl.Tensor[[T_DYN], pl.INT32],
     pool_ids: pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32],
     pool_counts: pl.Tensor[[T_DYN], pl.INT32],
     compact: pl.Tensor,
+    valid_keys: pl.Tensor,
     compact_table: pl.Tensor,
     compact_requests: pl.Tensor[[T_DYN], pl.INT32],
     compact_lengths: pl.Tensor[[T_DYN], pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
     ready: pl.Scalar[pl.TASK_ID],
 ):
-    """Gather eight-key candidate blocks into per-query contiguous GM pages."""
-    capacity = pl.tensor.dim(pool_ids, 1)
-    pages = capacity // 16
+    """Decode selected eight-key blocks and publish their page and causal validity."""
+    pages = pl.tensor.dim(compact_table, 1)
+    capacity = pages * 16
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_pool_plan", deps=[ready]) as planned:
         for token in pl.range(num_tokens):
             count = pl.min(capacity, pl.max(0, pl.read(pool_counts, [token])))
-            visible = pl.max(0, pl.read(lengths, [token]))
-            retained = pl.cast(pl.max(0, count * 8 - (8 - visible % 8) % 8), pl.INT32)
+            retained = pl.cast(count * CANDIDATE_BLOCK_SIZE, pl.INT32)
             pl.write(compact_lengths, [token], retained)
             pl.write(compact_requests, [token], pl.cast(token, pl.INT32))
             for page in pl.range(pages):
                 physical = pl.cast(token * pages + page, pl.INT32)
                 pl.write(compact_table, [token, page], physical)
-    cache_pages = pl.tensor.dim(decoded_keys, 0) // 128
+    cache_pages = pl.tensor.dim(cache, 0)
+    packed = pl.reshape(cache, [cache_pages * 128, IDX_PACKED])
+    scales = pl.reshape(cache_scale, [1, cache_pages * 128 * IDX_SCALES])
     gather_workers = pl.max(1, pl.min(pl.min(num_tokens * capacity, 32), pl.system.available_aiv_count()))
     with pl.spmd(gather_workers, name_hint="prefill_pool_gather", deps=[planned]) as gathered:
         worker = pl.tile.get_block_idx()
+        pairs = _index_fp4_pairs()
+        lanes = pl.cast(pl.tile.arange(0, [1, CANDIDATE_BLOCK_SIZE], dtype=pl.INT32), pl.FP32)
         for work in pl.range(worker, num_tokens * capacity, gather_workers):
             token = work // capacity
             slot = work % capacity
             values = pl.tile.full([8, INDEX_DIM], dtype=pl.BF16, value=0.0)
             count = pl.min(capacity, pl.max(0, pl.read(pool_counts, [token])))
+            live = pl.cast(0, pl.INT32)
             if slot < count:
                 logical = pl.read(pool_ids, [token, slot]) * 8
                 request = pl.read(request_ids, [token])
-                if logical >= 0 and logical < pl.read(lengths, [token]):
+                visible = pl.min(pl.read(lengths, [token]), pl.tensor.dim(table, 1) * 128)
+                if logical >= 0 and logical < visible and request >= 0 and request < pl.tensor.dim(table, 0):
                     physical_page = pl.read(table, [request, logical // 128])
                     if physical_page >= 0 and physical_page < cache_pages:
                         physical_row = physical_page * 128 + logical % 128
-                        values = pl.load(decoded_keys, [physical_row, 0], [8, INDEX_DIM])
-            pl.store(values, [work * 8, 0], compact)
+                        values = _decode_index_tile(packed, scales, physical_row, pairs, tile_rows=CANDIDATE_BLOCK_SIZE)
+                        live = pl.cast(pl.min(CANDIDATE_BLOCK_SIZE, visible - logical), pl.INT32)
+            mask = pl.tile.cmps(lanes, pl.cast(live, pl.FP32), cmp_type=2)
+            ones = pl.tile.full([1, CANDIDATE_BLOCK_SIZE], dtype=pl.FP32, value=1.0)
+            pl.store(pl.tile.select(mask, ones, 0.0), [token, slot * CANDIDATE_BLOCK_SIZE], valid_keys)
+            pl.store(values, [work * CANDIDATE_BLOCK_SIZE, 0], compact)
+    return gathered
+
+
+@pl.jit.inline(auto_scope=False)
+def _gather_pool_scores(
+    scores: pl.Tensor,
+    pool_ids: pl.Tensor,
+    counts: pl.Tensor,
+    lengths: pl.Tensor,
+    compact: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    ready: pl.Scalar[pl.TASK_ID],
+):
+    """Gather request-local scores in candidate order and mask the partial causal block."""
+    width = pl.tensor.dim(scores, 1)
+    workers = pl.min(48, num_tokens)
+    with pl.spmd(workers, name_hint="prefill_pool_gather_scores", deps=[ready]) as gathered:
+        worker = pl.tile.get_block_idx()
+        lanes = pl.tile.arange(0, [1, 256], dtype=pl.INT32)
+        groups = pl.shrs(lanes, CANDIDATE_BLOCK_SHIFT)
+        offsets = pl.sub(lanes, pl.shls(groups, CANDIDATE_BLOCK_SHIFT))
+        invalid = pl.reinterpret_view(pl.tile.full([1, 256], dtype=pl.INT32, value=-8388608), pl.FP32)
+        floor = pl.tile.fillpad(invalid, pad_value=pl.PadValue.zero)
+        tmp = pl.create_tile([1, 256], dtype=pl.INT32)
+        for token in pl.range(worker, num_tokens, workers):
+            row = pl.load(scores, [token, 0], [1, TOPK_ORDER_WIDTH], valid_shape=[1, width])
+            row = pl.tile.fillpad(row, pad_value=pl.PadValue.min)
+            visible = pl.min(width, pl.max(0, pl.read(lengths, [token])))
+            count = pl.min(pl.tensor.dim(pool_ids, 1), pl.max(0, pl.read(counts, [token])))
+            for slot in pl.range(0, count, 32):
+                batch = pl.min(32, count - slot)
+                ids = pl.load(pool_ids, [token, slot], [1, 32], valid_shape=[1, batch])
+                ids = pl.tile.fillpad(ids, pad_value=pl.PadValue.zero)
+                blocks = pl.tile.gather(ids, groups, tmp)
+                logical = pl.add(pl.shls(blocks, CANDIDATE_BLOCK_SHIFT), offsets)
+                safe = pl.minimum(pl.maximum(logical, 0), pl.cast(width - 1, pl.INT32))
+                gathered_scores = pl.tile.gather(row, safe, tmp)
+                selected = pl.tile.fillpad(gathered_scores, pad_value=pl.PadValue.zero)
+                from_end = pl.add(pl.mul(logical, -1), pl.cast(visible - 1, pl.INT32))
+                valid = pl.minimum(logical, from_end)
+                mask = pl.tile.cmps(pl.cast(valid, pl.FP32), 0.0, cmp_type=5)
+                values = pl.tile.select(mask, selected, floor)
+                pl.store(pl.set_validshape(values, 1, batch * CANDIDATE_BLOCK_SIZE),
+                         [token, slot * CANDIDATE_BLOCK_SIZE], compact)
     return gathered
 
 
@@ -661,6 +947,7 @@ def _index_score_panels(
     group: pl.Scalar[pl.INDEX],
     width: pl.Scalar[pl.INDEX],
     num_tokens: pl.Scalar[pl.INT32],
+    key_begin: pl.Scalar[pl.INDEX],
     query_tile: pl.constexpr,
     tile_n: pl.constexpr,
     skip_short: pl.constexpr,
@@ -673,8 +960,15 @@ def _index_score_panels(
             length = pl.cast(pl.max(0, pl.read(lengths, [token])), pl.INDEX)
             if skip_short and length <= INDEX_TOPK:
                 length = pl.cast(0, pl.INDEX)
-            visible = pl.max(visible, pl.min(length, width))
+            visible = pl.max(visible, pl.min(length - key_begin, width))
     return (visible + tile_n - 1) // tile_n
+
+
+@pl.jit.inline
+def _pair_max(values: pl.Tile[[1, INDEX_SCORE_POSITIONS_DYN], pl.FP32]):
+    even = pl.tile.gather_mask(values, mask_pattern=pl.tile.MaskPattern.P0101)
+    odd = pl.tile.gather_mask(values, mask_pattern=pl.tile.MaskPattern.P1010)
+    return pl.maximum(even, odd)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -686,6 +980,7 @@ def _prefill_index_scores(
     request_ids: pl.Tensor,
     lengths: pl.Tensor,
     output: pl.Tensor,
+    auxiliary: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
     ready: pl.Scalar[pl.TASK_ID],
     tile_n: pl.constexpr,
@@ -695,6 +990,10 @@ def _prefill_index_scores(
     materialize_padding: pl.constexpr,
     ordered_keys: pl.constexpr,
     physical_pages: pl.Scalar[pl.INDEX],
+    key_begin: pl.Scalar[pl.INDEX],
+    compact: pl.constexpr,
+    collect_blocks: pl.constexpr,
+    packed_pages: pl.constexpr = False,
 ):
     """Score contiguous paged MX index keys."""
     groups = pl.cast((num_tokens + query_tile - 1) // query_tile, pl.INDEX)
@@ -714,7 +1013,7 @@ def _prefill_index_scores(
             floor = pl.reinterpret_view(floor_bits, pl.FP32)
             for token in pl.range(worker, num_tokens, clear_workers):
                 group = token // query_tile
-                panels = _index_score_panels(lengths, group, width, num_tokens, query_tile, tile_n, skip_short)
+                panels = _index_score_panels(lengths, group, width, num_tokens, key_begin, query_tile, tile_n, skip_short)
                 for begin in pl.range(panels * tile_n, width, 128):
                     pl.store(pl.set_validshape(floor, 1, pl.min(128, width - begin)), [token, begin], output)
         clear_deps[0] = clear_tid
@@ -736,28 +1035,32 @@ def _prefill_index_scores(
             invalid_bits = pl.tile.full([1, tile_n // 2], dtype=pl.INT32, value=-8388608)
             invalid = pl.reinterpret_view(invalid_bits, pl.FP32)
         for group in pl.range(first_group, groups, score_workers):
-            panels = _index_score_panels(lengths, group, width, num_tokens, query_tile, tile_n, skip_short)
+            panels = _index_score_panels(lengths, group, width, num_tokens, key_begin, query_tile, tile_n, skip_short)
             if panel_lane < panels:
                 token = group * query_tile
                 request = pl.cast(0, pl.INT32)
-                if query_tile == 1:
+                if query_tile == 1 or ordered_keys:
                     request = pl.read(request_ids, [token])
                 safe_request = pl.cast(pl.min(requests - 1, pl.max(request, 0)), pl.INDEX)
                 live = pl.min(query_tile, num_tokens - token)
-                query_panel = pl.load(query_bf16, [token * INDEX_H, 0], [head_rows, INDEX_DIM],
+                query_panel = pl.load(query_bf16, [token * INDEX_H, 0], [query_tile * INDEX_H, INDEX_DIM],
                                       target_memory=pl.MemorySpace.Mat)
                 for _ in pl.split_aiv(2, mode=pl.SplitMode.LEFT_RIGHT):
                     weight_rows = pl.load(weights, [token, 0], [query_tile, INDEX_H], valid_shape=[live, INDEX_H])
                     weight_rows = pl.tile.fillpad(weight_rows, pad_value=pl.PadValue.zero)
                     scaled_weights = _scale_index_weights(weight_rows)
-                    head_weights = pl.reshape(pl.cast(scaled_weights, pl.FP32), [head_rows, 1])
+                    head_weights = pl.reshape(pl.cast(scaled_weights, pl.FP32), [query_tile * INDEX_H, 1])
                 panel_count = (panels - panel_lane + panel_stride - 1) // panel_stride
                 for panel in pl.pipeline(panel_count, stage=2):
                     macro = panel_lane + panel * panel_stride
-                    begin = macro * tile_n
+                    offset = macro * tile_n
+                    begin = key_begin + offset
                     first_page = begin // 128
                     if ordered_keys:
-                        key_panel = pl.load(decoded_keys, [begin, 0], [tile_n, INDEX_DIM],
+                        key_row = offset
+                        if packed_pages:
+                            key_row = safe_request * (pl.tensor.dim(decoded_keys, 0) // requests) + offset
+                        key_panel = pl.load(decoded_keys, [key_row, 0], [tile_n, INDEX_DIM],
                                             target_memory=pl.MemorySpace.Mat)
                     elif tile_n == 128:
                         page = pl.read(block_table, [safe_request, pl.min(table_width - 1, first_page)])
@@ -773,40 +1076,261 @@ def _prefill_index_scores(
                             key_panel = pl.gather_row(
                                 key_panel, decoded_keys, [part * 128, 0], [part_row, 0], [128, INDEX_DIM],
                             )
-                    product = pl.matmul(query_panel, pl.tile.transpose_view(key_panel), out_dtype=pl.FP32)
-                    for lane in pl.split_aiv(2, mode=pl.SplitMode.LEFT_RIGHT):
-                        dot = pl.aiv_shard(product)
-                        lane_begin = begin + lane * lane_cols
-                        logical_page = lane_begin // 128
-                        safe_page_slot = pl.min(table_width - 1, logical_page)
-                        output_page = pl.read(block_table, [safe_request, safe_page_slot])
-                        rounded = pl.cast(dot, pl.BF16, mode="rint")
-                        relu = pl.maximum(pl.cast(rounded, pl.FP32), 0.0)
-                        weighted = pl.row_expand_mul(relu, head_weights)
-                        weighted = pl.cast(pl.cast(weighted, pl.BF16, mode="rint"), pl.FP32)
-                        for row in pl.unroll(query_tile):
-                            if token + row < num_tokens and lane_begin < width:
-                                heads = pl.tile.slice(weighted, [INDEX_H, tile_n // 2], [row * INDEX_H, 0])
-                                sum_tmp = pl.create_tile([INDEX_H, tile_n // 2], dtype=pl.FP32)
-                                sums = pl.cast(pl.col_sum(heads, tmp_tile=sum_tmp), pl.BF16, mode="rint")
-                                reduced_scores = pl.cast(sums, pl.FP32)
-                                masked = invalid
-                                if request >= 0 and request < requests and logical_page < table_width:
-                                    if output_page >= 0 and output_page < cache_pages:
-                                        if ordered_keys:
-                                            masked = reduced_scores
-                                        else:
-                                            row_length = pl.read(lengths, [token + row])
-                                            if query_tile > 1 and pl.read(request_ids, [token + row]) != 0:
-                                                row_length = pl.cast(0, pl.INT32)
-                                            if skip_short and row_length <= INDEX_TOPK:
-                                                row_length = pl.cast(0, pl.INT32)
-                                            edge = pl.cast(pl.cast(row_length - lane_begin, pl.INT32), pl.FP32)
-                                            visible_mask = pl.tile.cmps(lanes, edge, cmp_type=2)
-                                            masked = pl.tile.select(visible_mask, reduced_scores, invalid)
-                                cols = pl.min(lane_cols, width - lane_begin)
-                                pl.store(pl.set_validshape(masked, 1, cols), [token + row, lane_begin], output)
+                    key_rhs = pl.tile.transpose_view(key_panel)
+                    if query_tile == INDEX_SCORE_SHARED_QUERIES:
+                        # The two query pairs share one resident key tile in L0B.
+                        key_rhs = pl.move(key_rhs, target_memory=pl.MemorySpace.Right)
+                    for part in pl.range(query_tile * INDEX_H // head_rows):
+                        lhs = query_panel
+                        if query_tile == INDEX_SCORE_SHARED_QUERIES:
+                            lhs = pl.tile.extract(query_panel, part * head_rows, 0, [head_rows, INDEX_DIM],
+                                                  target_memory=pl.MemorySpace.Left)
+                        product = pl.matmul(lhs, key_rhs, out_dtype=pl.FP32)
+                        for lane in pl.split_aiv(2, mode=pl.SplitMode.LEFT_RIGHT):
+                            dot = pl.aiv_shard(product)
+                            lane_offset = offset + lane * lane_cols
+                            lane_begin = key_begin + lane_offset
+                            logical_page = lane_begin // 128
+                            safe_page_slot = pl.min(table_width - 1, logical_page)
+                            output_page = pl.read(block_table, [safe_request, safe_page_slot])
+                            part_weights = head_weights
+                            if query_tile == INDEX_SCORE_SHARED_QUERIES:
+                                part_weights = pl.tile.slice(head_weights, [head_rows, 1], [part * head_rows, 0])
+                            rounded = pl.cast(dot, pl.BF16, mode="rint")
+                            relu = pl.maximum(pl.cast(rounded, pl.FP32), 0.0)
+                            weighted = pl.row_expand_mul(relu, part_weights)
+                            weighted = pl.cast(pl.cast(weighted, pl.BF16, mode="rint"), pl.FP32)
+                            for row in pl.unroll(head_rows // INDEX_H):
+                                row_token = token + part * (head_rows // INDEX_H) + row
+                                if row_token < num_tokens and lane_offset < width:
+                                    heads = pl.tile.slice(weighted, [INDEX_H, tile_n // 2], [row * INDEX_H, 0])
+                                    sum_tmp = pl.create_tile([INDEX_H, tile_n // 2], dtype=pl.FP32)
+                                    sums = pl.cast(pl.col_sum(heads, tmp_tile=sum_tmp), pl.BF16, mode="rint")
+                                    reduced_scores = pl.cast(sums, pl.FP32)
+                                    masked = invalid
+                                    if request >= 0 and request < requests and logical_page < table_width:
+                                        if output_page >= 0 and output_page < cache_pages:
+                                            if ordered_keys:
+                                                masked = reduced_scores
+                                            else:
+                                                row_length = pl.read(lengths, [row_token])
+                                                if query_tile > 1 and pl.read(request_ids, [row_token]) != 0:
+                                                    row_length = pl.cast(0, pl.INT32)
+                                                if skip_short and row_length <= INDEX_TOPK:
+                                                    row_length = pl.cast(0, pl.INT32)
+                                                edge = pl.cast(pl.cast(row_length - lane_begin, pl.INT32), pl.FP32)
+                                                visible_mask = pl.tile.cmps(lanes, edge, cmp_type=2)
+                                                masked = pl.tile.select(visible_mask, reduced_scores, invalid)
+                                    if compact:
+                                        live_keys = pl.load(auxiliary, [row_token, lane_offset], [1, tile_n // 2])
+                                        keep = pl.tile.cmps(live_keys, 0.0, cmp_type=4)
+                                        masked = pl.tile.select(keep, masked, invalid)
+                                    if collect_blocks:
+                                        visible_keys = pl.read(lengths, [row_token])
+                                        live_cols = pl.min(tile_n // 2, visible_keys - lane_begin)
+                                        if live_cols > 0:
+                                            valid_scores = pl.set_validshape(masked, 1, live_cols)
+                                            padded_scores = pl.tile.fillpad(valid_scores, pad_value=pl.PadValue.min)
+                                            pairs = _pair_max(padded_scores)
+                                            quads = _pair_max(pairs)
+                                            peaks = _pair_max(quads)
+                                            blocks = (live_cols + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE
+                                            if visible_keys <= lane_begin + tile_n // 2:
+                                                pl.tile.write(peaks, [0, blocks - 1], 1e30)
+                                            pl.store(pl.set_validshape(peaks, 1, blocks),
+                                                     [row_token, lane_offset // CANDIDATE_BLOCK_SIZE], auxiliary)
+                                    cols = pl.min(lane_cols, width - lane_offset)
+                                    pl.store(pl.set_validshape(masked, 1, cols), [row_token, lane_offset], output)
     return score_tid
+
+
+@pl.jit.inline(auto_scope=False)
+def _prepare_band_weights(
+    weights: pl.Tensor, coefficients: pl.Tensor, reducer: pl.Tensor,
+    count: pl.Scalar[pl.INT32], ready: pl.Scalar[pl.TASK_ID], paired: pl.constexpr = False,
+):
+    """Pack the four head diagonals and selector once for every query group."""
+    groups = (count + 3) // 4
+    prep_workers = pl.min(count, pl.system.available_aiv_count())
+    with pl.spmd(prep_workers, name_hint="prefill_index_score_coefficients", deps=[ready]) as prepared:
+        worker = pl.tile.get_block_idx()
+        if paired:
+            pixels = pl.tile.arange(0, [1, 4 * INDEX_H * INDEX_H], dtype=pl.INT32)
+            row_id = pl.shrs(pixels, 6)
+            col_id = pl.sub(pixels, pl.shls(row_id, 6))
+            keep = pl.tile.cmps(pl.cast(pl.sub(row_id, col_id), pl.FP32), 0.0, cmp_type=0)
+            ones = pl.tile.full([2 * INDEX_H, 2 * INDEX_H], dtype=pl.FP32, value=1.0)
+            for pair in pl.range(worker, groups * 2, prep_workers):
+                token = pair * 2
+                safe_token = pl.min(token, count - 1)
+                raw = pl.load(weights, [safe_token, 0], [2, INDEX_H], valid_shape=[pl.min(2, count - safe_token), INDEX_H])
+                padded = pl.set_validshape(pl.tile.fillpad(raw, pad_value=pl.PadValue.zero), 2, INDEX_H)
+                factors = pl.reshape(pl.cast(_scale_index_weights(padded), pl.FP32), [2 * INDEX_H, 1])
+                expanded = pl.reshape(pl.row_expand_mul(ones, factors), [1, 4 * INDEX_H * INDEX_H])
+                matrix = pl.reshape(pl.tile.select(keep, expanded, 0.0), [2 * INDEX_H, 2 * INDEX_H])
+                pl.store(pl.cast(matrix, pl.BF16), [token * INDEX_H, 0], coefficients)
+        else:
+            ids = pl.tile.arange(0, [1, INDEX_H * INDEX_H], dtype=pl.INT32)
+            diagonal = pl.sub(ids, pl.mul(pl.shrs(ids, 5), INDEX_H + 1))
+            keep = pl.tile.cmps(pl.cast(diagonal, pl.FP32), 0.0, cmp_type=0)
+            ones = pl.tile.full([INDEX_H, INDEX_H], dtype=pl.FP32, value=1.0)
+            for token in pl.range(worker, groups * 4, prep_workers):
+                row_factors = pl.tile.full([1, INDEX_H], dtype=pl.FP32, value=0.0)
+                if token < count:
+                    row_factors = pl.cast(_scale_index_weights(pl.load(weights, [token, 0], [1, INDEX_H])), pl.FP32)
+                expanded = pl.reshape(pl.col_expand_mul(ones, row_factors), [1, INDEX_H * INDEX_H])
+                matrix = pl.reshape(pl.tile.select(keep, expanded, 0.0), [INDEX_H, INDEX_H])
+                pl.store(pl.cast(matrix, pl.BF16), [token * INDEX_H, 0], coefficients)
+        if worker == 0:
+            cells = pl.tile.arange(0, [1, 16 * 4 * INDEX_H], dtype=pl.INT32)
+            selector_row = pl.shrs(cells, 7)
+            selector_group = pl.shrs(pl.sub(cells, pl.shls(selector_row, 7)), 5)
+            active = pl.tile.cmps(pl.cast(pl.sub(selector_group, selector_row), pl.FP32), 0.0, cmp_type=0)
+            full = pl.tile.full([1, 16 * 4 * INDEX_H], dtype=pl.FP32, value=1.0)
+            selector = pl.reshape(pl.tile.select(active, full, 0.0), [16, 4 * INDEX_H])
+            pl.store(pl.cast(selector, pl.BF16), [0, 0], reducer)
+    return prepared
+
+
+@pl.jit.inline(auto_scope=False)
+def _score_dense_band(
+    query: pl.Tensor, coefficients: pl.Tensor, reducer: pl.Tensor, keys: pl.Tensor,
+    owners: pl.Tensor, lengths: pl.Tensor, scores: pl.Tensor, count: pl.Scalar[pl.INT32],
+    key_stride: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID], key_begin: pl.Scalar[pl.INDEX],
+    skip_short: pl.constexpr, packed: pl.constexpr, paired: pl.constexpr = False, stagger: pl.constexpr = False,
+):
+    """Keep query and diagonal weights in L0 while streaming ordered key panels."""
+    groups = (count + 3) // 4
+    width = pl.tensor.dim(scores, 1)
+    query_heads = pl.tensor.dim(query, 0) * INDEX_H
+    flat = pl.reshape(query, [query_heads, INDEX_DIM])
+    workers = pl.min(pl.min(groups * ((width + 255) // 256), INDEX_SCORE_WORKERS), pl.system.available_cluster_count())
+    entry = pl.array.create(1, pl.TASK_ID)
+    entry[0] = ready
+    with pl.spmd(workers, name_hint="prefill_index_cube_scores", deps=[entry[0]]) as calculated:
+        worker = pl.tile.get_block_idx()
+        first = worker % groups
+        stripe = worker // groups
+        stride = (workers + groups - 1 - first) // groups
+        reduction = pl.load(reducer, [0, 0], [16, 4 * INDEX_H], target_memory=pl.Mem.Mat)
+        reduction_left = pl.move(reduction, target_memory=pl.Mem.Left)
+        for group in pl.range(first, groups, workers):
+            panels = _index_score_panels(lengths, group, width, count, key_begin, 4, 256, skip_short)
+            if stripe < panels:
+                token = group * 4
+                key_base = pl.cast(0, pl.INDEX)
+                if packed:
+                    key_base = pl.cast(pl.read(owners, [token]), pl.INDEX) * key_stride
+                q = pl.load(flat, [token * INDEX_H, 0], [4 * INDEX_H, INDEX_DIM], target_memory=pl.Mem.Mat)
+                q_left = pl.move(q, target_memory=pl.Mem.Left)
+                if paired:
+                    pair_diagonals = pl.load(coefficients, [token * INDEX_H, 0], [4 * INDEX_H, 2 * INDEX_H], target_memory=pl.Mem.Mat)
+                    pair_weight0 = pl.tile.extract(pair_diagonals, 0, 0, [2 * INDEX_H, 2 * INDEX_H], target_memory=pl.Mem.Left)
+                    pair_weight1 = pl.tile.extract(pair_diagonals, 2 * INDEX_H, 0, [2 * INDEX_H, 2 * INDEX_H], target_memory=pl.Mem.Left)
+                else:
+                    factors = pl.load(coefficients, [token * INDEX_H, 0], [4 * INDEX_H, INDEX_H], target_memory=pl.Mem.Mat)
+                    f0 = pl.tile.extract(factors, 0, 0, [INDEX_H, INDEX_H], target_memory=pl.Mem.Left)
+                    f1 = pl.tile.extract(factors, INDEX_H, 0, [INDEX_H, INDEX_H], target_memory=pl.Mem.Left)
+                    f2 = pl.tile.extract(factors, 2 * INDEX_H, 0, [INDEX_H, INDEX_H], target_memory=pl.Mem.Left)
+                    f3 = pl.tile.extract(factors, 3 * INDEX_H, 0, [INDEX_H, INDEX_H], target_memory=pl.Mem.Left)
+                rounds = (panels - stripe + stride - 1) // stride
+                for step in pl.pipeline(rounds, stage=2):
+                    offset = (stripe + step * stride) * 256
+                    if stagger:
+                        # Stage both adjacent K panels with one contiguous read, keeping the two
+                        # independent 128-column accumulators and the original BF16 rounding points.
+                        key_pair = pl.load(keys, [key_base + offset, 0], [256, INDEX_DIM], target_memory=pl.Mem.Mat)
+                        kt = pl.tile.transpose_view(key_pair)
+                        k0 = pl.tile.extract(kt, 0, 0, [INDEX_DIM, 128], target_memory=pl.Mem.Right)
+                        k1 = pl.tile.extract(kt, 0, 128, [INDEX_DIM, 128], target_memory=pl.Mem.Right)
+                        dot0 = pl.matmul(q_left, k0, out_dtype=pl.FP32)
+                        dot1 = pl.matmul(q_left, k1, out_dtype=pl.FP32)
+                        pos0 = pl.tile.create([4 * INDEX_H, 128], pl.BF16, target_memory=pl.Mem.Mat)
+                        pos1 = pl.tile.create([4 * INDEX_H, 128], pl.BF16, target_memory=pl.Mem.Mat)
+                        pos0 = pl.tile.assemble(pos0, dot0, [0, 0], pre_relu=True)
+                        pos1 = pl.tile.assemble(pos1, dot1, [0, 0], pre_relu=True)
+                        product0 = pl.tile.create([4 * INDEX_H, 128], pl.BF16, target_memory=pl.Mem.Mat)
+                        product1 = pl.tile.create([4 * INDEX_H, 128], pl.BF16, target_memory=pl.Mem.Mat)
+                        for half in pl.unroll(2):
+                            head0 = pl.tile.extract(pos0, half * 2 * INDEX_H, 0, [2 * INDEX_H, 128], target_memory=pl.Mem.Right)
+                            head1 = pl.tile.extract(pos1, half * 2 * INDEX_H, 0, [2 * INDEX_H, 128], target_memory=pl.Mem.Right)
+                            if half == 0:
+                                term0 = pl.matmul(pair_weight0, head0, out_dtype=pl.FP32)
+                                term1 = pl.matmul(pair_weight0, head1, out_dtype=pl.FP32)
+                            else:
+                                term0 = pl.matmul(pair_weight1, head0, out_dtype=pl.FP32)
+                                term1 = pl.matmul(pair_weight1, head1, out_dtype=pl.FP32)
+                            product0 = pl.tile.assemble(product0, term0, [half * 2 * INDEX_H, 0])
+                            product1 = pl.tile.assemble(product1, term1, [half * 2 * INDEX_H, 0])
+                        reduced0 = pl.matmul(reduction_left, product0, out_dtype=pl.FP32)
+                        reduced1 = pl.matmul(reduction_left, product1, out_dtype=pl.FP32)
+                        pl.store(pl.set_validshape(reduced0, 4, 128), [token, offset], scores)
+                        pl.store(pl.set_validshape(reduced1, 4, 128), [token, offset + 128], scores)
+                    else:
+                        k = pl.load(keys, [key_base + offset, 0], [256, INDEX_DIM], target_memory=pl.Mem.Mat)
+                        dots = pl.matmul(q_left, pl.tile.transpose_view(k), out_dtype=pl.FP32)
+                        positive = pl.tile.create([4 * INDEX_H, 256], pl.BF16, target_memory=pl.Mem.Mat)
+                        positive = pl.tile.assemble(positive, dots, [0, 0], pre_relu=True)
+                        weighted = pl.tile.create([4 * INDEX_H, 256], pl.BF16, target_memory=pl.Mem.Mat)
+                        if paired:
+                            pair_heads0 = pl.tile.extract(positive, 0, 0, [2 * INDEX_H, 256], target_memory=pl.Mem.Right)
+                            weighted = pl.tile.assemble(weighted, pl.matmul(pair_weight0, pair_heads0, out_dtype=pl.FP32), [0, 0])
+                            pair_heads1 = pl.tile.extract(positive, 2 * INDEX_H, 0, [2 * INDEX_H, 256], target_memory=pl.Mem.Right)
+                            weighted = pl.tile.assemble(weighted, pl.matmul(pair_weight1, pair_heads1, out_dtype=pl.FP32), [2 * INDEX_H, 0])
+                        else:
+                            h0 = pl.tile.extract(positive, 0, 0, [INDEX_H, 256], target_memory=pl.Mem.Right)
+                            weighted = pl.tile.assemble(weighted, pl.matmul(f0, h0, out_dtype=pl.FP32), [0, 0])
+                            h1 = pl.tile.extract(positive, INDEX_H, 0, [INDEX_H, 256], target_memory=pl.Mem.Right)
+                            weighted = pl.tile.assemble(weighted, pl.matmul(f1, h1, out_dtype=pl.FP32), [INDEX_H, 0])
+                            h2 = pl.tile.extract(positive, 2 * INDEX_H, 0, [INDEX_H, 256], target_memory=pl.Mem.Right)
+                            weighted = pl.tile.assemble(weighted, pl.matmul(f2, h2, out_dtype=pl.FP32), [2 * INDEX_H, 0])
+                            h3 = pl.tile.extract(positive, 3 * INDEX_H, 0, [INDEX_H, 256], target_memory=pl.Mem.Right)
+                            weighted = pl.tile.assemble(weighted, pl.matmul(f3, h3, out_dtype=pl.FP32), [3 * INDEX_H, 0])
+                        reduced = pl.matmul(reduction_left, weighted, out_dtype=pl.FP32)
+                        pl.store(pl.set_validshape(reduced, 4, 256), [token, offset], scores)
+    return calculated
+
+
+@pl.jit.inline(auto_scope=False)
+def _score_ordered_index_queries(
+    query: pl.Tensor,
+    weights: pl.Tensor,
+    decoded_keys: pl.Tensor,
+    table: pl.Tensor,
+    requests: pl.Tensor,
+    lengths: pl.Tensor,
+    scores: pl.Tensor,
+    block_scores: pl.Tensor,
+    count: pl.Scalar[pl.INT32],
+    ready: pl.Scalar[pl.TASK_ID],
+    cache_pages: pl.Scalar[pl.INDEX],
+    key_begin: pl.Scalar[pl.INDEX],
+    c2a: pl.constexpr,
+    collect_blocks: pl.constexpr,
+):
+    """Share ordered key panels across four, two, or one query."""
+    done = pl.array.create(1, pl.TASK_ID)
+    if count >= INDEX_SCORE_SHARED_QUERIES:
+        done[0] = _prefill_index_scores(
+            query, weights, decoded_keys, table, requests, lengths, scores, block_scores, count, ready,
+            tile_n=256, query_tile=INDEX_SCORE_SHARED_QUERIES, skip_short=c2a,
+            head_rows=INDEX_SCORE_QUERY_TILE * INDEX_H, materialize_padding=False,
+            ordered_keys=True, physical_pages=cache_pages, key_begin=key_begin, compact=False, collect_blocks=collect_blocks, packed_pages=False,
+        )
+    elif count >= INDEX_SCORE_QUERY_TILE:
+        done[0] = _prefill_index_scores(
+            query, weights, decoded_keys, table, requests, lengths, scores, block_scores, count, ready,
+            tile_n=256, query_tile=INDEX_SCORE_QUERY_TILE, skip_short=c2a,
+            head_rows=INDEX_SCORE_QUERY_TILE * INDEX_H, materialize_padding=False,
+            ordered_keys=True, physical_pages=cache_pages, key_begin=key_begin, compact=False, collect_blocks=collect_blocks, packed_pages=False,
+        )
+    else:
+        done[0] = _prefill_index_scores(
+            query, weights, decoded_keys, table, requests, lengths, scores, block_scores, count, ready,
+            tile_n=128, query_tile=1, skip_short=c2a, head_rows=INDEX_H, materialize_padding=False,
+            ordered_keys=True, physical_pages=cache_pages, key_begin=key_begin, compact=False, collect_blocks=collect_blocks, packed_pages=False,
+        )
+    return done[0]
 
 
 @pl.jit.inline
@@ -948,6 +1472,27 @@ def _select_c1a_topk(
     return selected
 
 
+@pl.jit.inline
+def _store_short_index_row(
+    table: pl.Tensor, output: pl.Tensor, token: pl.Scalar[pl.INDEX], request: pl.Scalar[pl.INT32],
+    length: pl.Scalar[pl.INDEX], cache_pages: pl.Scalar[pl.INDEX],
+):
+    """Emit all present keys in causal order and pad the unused tail."""
+    empty = pl.tile.full([1, INDEX_TOPK], dtype=pl.INT32, value=-1)
+    pl.store(empty, [token, 0], output)
+    written = pl.cast(0, pl.INDEX)
+    for part in pl.range(INDEX_TOPK // 128):
+        begin = part * 128
+        if begin < length and request >= 0 and request < pl.tensor.dim(table, 0):
+            page = pl.read(table, [request, part])
+            if page >= 0 and page < cache_pages:
+                count = pl.min(128, length - begin)
+                indices = pl.add(pl.tile.arange(0, [1, 128], dtype=pl.INT32), pl.cast(page * 128, pl.INT32))
+                pl.store(pl.set_validshape(indices, 1, count), [token, written], output)
+                written = written + count
+    return output
+
+
 @pl.jit.inline(auto_scope=False)
 def _select_c2a_topk(
     scores: pl.Tensor,
@@ -970,19 +1515,8 @@ def _select_c2a_topk(
         for token in pl.range(select_topk_worker, select_topk_tiles, select_topk_workers):
             request = pl.read(requests, [token])
             length = pl.min(pl.max(pl.read(lengths, [token]), 0), width)
-            empty = pl.tile.full([1, INDEX_TOPK], dtype=pl.INT32, value=-1)
-            pl.store(empty, [token, 0], output)
             if length <= INDEX_TOPK:
-                written = pl.cast(0, pl.INDEX)
-                for part in pl.range(INDEX_TOPK // 128):
-                    begin = part * 128
-                    if begin < length and request >= 0 and request < pl.tensor.dim(table, 0):
-                        page = pl.read(table, [request, part])
-                        if page >= 0 and page < cache_pages:
-                            count = pl.min(128, length - begin)
-                            short_rows = pl.add(pl.tile.arange(0, [1, 128], dtype=pl.INT32), pl.cast(page * 128, pl.INT32))
-                            pl.store(pl.set_validshape(short_rows, 1, count), [token, written], output)
-                            written = written + count
+                _store_short_index_row(table, output, token, request, length, cache_pages)
             else:
                 running = pl.tile.full([1, TOPK_PAIR_WIDTH], dtype=pl.FP32, value=SORT_FLOOR)
                 for leaf, (previous,) in pl.range((length + LEAF - 1) // LEAF, init_values=(running,)):
@@ -1021,6 +1555,69 @@ def _select_c2a_topk(
 
 
 @pl.jit.inline
+def _rank_index_leaf_values(
+    values: pl.Tile[[1, INDEX_SCORE_POSITIONS_DYN], pl.FP32],
+    leaf_ids: pl.Tile[[1, INDEX_SCORE_POSITIONS_DYN], pl.INT32],
+    leaf_priority: pl.Tile[[1, INDEX_SCORE_POSITIONS_DYN], pl.INT32], begin: pl.Scalar[pl.INDEX],
+    logical_base: pl.Scalar[pl.INDEX], local_priority: pl.constexpr, leaf_size: pl.constexpr,
+):
+    values = pl.reshape(values, [1, leaf_size])
+    leaf_ids = pl.reshape(leaf_ids, [1, leaf_size])
+    leaf_priority = pl.reshape(leaf_priority, [1, leaf_size])
+    base = pl.cast(begin, pl.INT32)
+    indices = pl.add(leaf_ids, base + pl.cast(logical_base, pl.INT32))
+    bf16_bits = pl.shrs(pl.reinterpret_view(values, pl.INT32), 16)
+    sign = pl.shrs(bf16_bits, 15)
+    positive_rank = pl.add(bf16_bits, 32768)
+    negative_rank = pl.mul(bf16_bits, -1)
+    rank = pl.add(positive_rank, pl.mul(sign, pl.sub(positive_rank, negative_rank)))
+    priority = leaf_priority
+    if not local_priority:
+        priority = pl.sub(leaf_priority, base)
+    key_bits = pl.add(pl.shls(rank, TOPK_ORDER_BITS), priority)
+    finite = pl.tile.cmps(values, -1e29, cmp_type=4)
+    keys = pl.tile.select(finite, pl.reinterpret_view(key_bits, pl.FP32), 0.0)
+    pairs = pl.tile.sort32(keys, pl.reinterpret_view(indices, pl.UINT32))
+    pairs = pl.tile.mrgsort(pairs, block_len=64)
+    pairs = pl.tile.mrgsort(pairs, block_len=256)
+    if leaf_size == TOPK_SHORT_LEAF:
+        # Two 512-key runs remain after the 256-element merge.
+        left = pl.tile.slice(pairs, [1, TOPK_PAIR_WIDTH], [0, 0])
+        right = pl.tile.slice(pairs, [1, TOPK_PAIR_WIDTH], [0, TOPK_PAIR_WIDTH])
+        merge_tmp = pl.create_tile([1, 2 * TOPK_PAIR_WIDTH], dtype=pl.FP32)
+        pairs = pl.tile.mrgsort(left, right, tmp=merge_tmp)
+    elif leaf_size == LEAF:
+        pairs = pl.tile.mrgsort(pairs, block_len=1024)
+    return pl.tile.slice(pairs, [1, TOPK_PAIR_WIDTH], [0, 0])
+
+
+@pl.jit.inline
+def _rank_index_live_leaf(
+    values: pl.Tile[[1, INDEX_SCORE_POSITIONS_DYN], pl.FP32],
+    leaf_ids: pl.Tile[[1, LEAF], pl.INT32], leaf_priority: pl.Tile[[1, LEAF], pl.INT32],
+    begin: pl.Scalar[pl.INDEX], size: pl.Scalar[pl.INDEX], logical_base: pl.Scalar[pl.INDEX],
+    local_priority: pl.constexpr, leaf_size: pl.constexpr,
+):
+    # A partial causal leaf needs only the 512/1024-position sort network.
+    if size <= INDEX_TOPK:
+        winners = _rank_index_leaf_values(
+            pl.tile.slice(values, [1, INDEX_TOPK], [0, 0]), pl.tile.slice(leaf_ids, [1, INDEX_TOPK], [0, 0]),
+            pl.tile.slice(leaf_priority, [1, INDEX_TOPK], [0, 0]), begin, logical_base, local_priority, INDEX_TOPK,
+        )
+    elif size <= TOPK_SHORT_LEAF:
+        winners = _rank_index_leaf_values(
+            pl.tile.slice(values, [1, TOPK_SHORT_LEAF], [0, 0]), pl.tile.slice(leaf_ids, [1, TOPK_SHORT_LEAF], [0, 0]),
+            pl.tile.slice(leaf_priority, [1, TOPK_SHORT_LEAF], [0, 0]), begin, logical_base, local_priority, TOPK_SHORT_LEAF,
+        )
+    else:
+        winners = _rank_index_leaf_values(
+            values, pl.tile.slice(leaf_ids, [1, leaf_size], [0, 0]),
+            pl.tile.slice(leaf_priority, [1, leaf_size], [0, 0]), begin, logical_base, local_priority, leaf_size,
+        )
+    return winners
+
+
+@pl.jit.inline
 def _rank_paged_topk_leaf(
     scores: pl.Tensor,
     token: pl.Scalar[pl.INDEX],
@@ -1028,26 +1625,74 @@ def _rank_paged_topk_leaf(
     length: pl.Scalar[pl.INDEX],
     leaf_ids: pl.Tile[[1, LEAF], pl.INT32],
     leaf_priority: pl.Tile[[1, LEAF], pl.INT32],
+    leaf_size: pl.constexpr,
+    logical_base: pl.Scalar[pl.INDEX],
+    local_priority: pl.constexpr,
+    bf_scores: pl.constexpr,
 ):
-    cols = pl.min(LEAF, length - begin)
-    raw = pl.load(scores, [token, begin], [1, LEAF], valid_shape=[1, cols])
-    values = pl.tile.fillpad(raw, pad_value=pl.PadValue.min)
-    base = pl.cast(begin, pl.INT32)
-    indices = pl.add(leaf_ids, base)
-    bf16_bits = pl.shrs(pl.reinterpret_view(values, pl.INT32), 16)
-    sign = pl.shrs(bf16_bits, 15)
-    positive_rank = pl.add(bf16_bits, 32768)
-    negative_rank = pl.mul(bf16_bits, -1)
-    rank = pl.add(positive_rank, pl.mul(sign, pl.sub(positive_rank, negative_rank)))
-    priority = pl.sub(leaf_priority, base)
-    key_bits = pl.add(pl.shls(rank, TOPK_ORDER_BITS), priority)
-    finite = pl.tile.cmps(values, -1e29, cmp_type=4)
-    keys = pl.tile.select(finite, pl.reinterpret_view(key_bits, pl.FP32), 0.0)
-    pairs = pl.tile.sort32(keys, pl.reinterpret_view(indices, pl.UINT32))
-    pairs = pl.tile.mrgsort(pairs, block_len=64)
-    pairs = pl.tile.mrgsort(pairs, block_len=256)
-    pairs = pl.tile.mrgsort(pairs, block_len=1024)
-    return pl.tile.slice(pairs, [1, TOPK_PAIR_WIDTH], [0, 0])
+    cols = pl.min(leaf_size, length - begin)
+    raw = pl.load(scores, [token, begin], [1, leaf_size], valid_shape=[1, cols])
+    if bf_scores:
+        values = pl.tile.fillpad(pl.cast(raw, pl.FP32), pad_value=pl.PadValue.min)
+    else:
+        values = pl.tile.fillpad(raw, pad_value=pl.PadValue.min)
+    return _rank_index_live_leaf(values, leaf_ids, leaf_priority, begin, cols, logical_base, local_priority, leaf_size)
+
+
+@pl.jit.inline
+def _store_index_rows(
+    table: pl.Tensor,
+    pool_ids: pl.Tensor,
+    output: pl.Tensor,
+    token: pl.Scalar[pl.INDEX],
+    request: pl.Scalar[pl.INDEX],
+    cache_pages: pl.Scalar[pl.INDEX],
+    chosen: pl.Tile[[1, INDEX_TOPK], pl.INT32],
+    valid: pl.Tile[[1, INDEX_TOPK // 8], pl.UINT8],
+    use_scores: pl.Scalar[pl.BOOL],
+    max_pages: pl.constexpr,
+    pool: pl.constexpr,
+    c2a: pl.constexpr,
+):
+    """Map selected keys to physical rows and order the valid prefix."""
+    cached_pages = pl.min(pl.tensor.dim(table, 1), max_pages)
+    safe_ids = pl.tile.select(valid, chosen, 0)
+    logical = safe_ids
+    gather_tmp = pl.create_tile([1, INDEX_TOPK], dtype=pl.INT32)
+    if pool:
+        block_count = pl.tensor.dim(pool_ids, 1)
+        raw_blocks = pl.load(pool_ids, [token, 0], [1, CANDIDATE_TOPK_BLOCKS], valid_shape=[1, block_count])
+        blocks = pl.tile.fillpad(raw_blocks, pad_value=pl.PadValue.zero)
+        block_lanes = pl.shrs(safe_ids, 3)
+        block_ids = pl.tile.gather(blocks, block_lanes, gather_tmp)
+        block_offsets = pl.sub(safe_ids, pl.shls(block_lanes, 3))
+        logical = pl.add(pl.shls(block_ids, 3), block_offsets)
+    page_slots = pl.shrs(logical, 7)
+    max_page_slot = pl.cast(cached_pages - 1, pl.INT32)
+    safe_slots = pl.minimum(pl.maximum(page_slots, 0), max_page_slot)
+    raw_pages = pl.load(table, [request, 0], [1, max_pages], valid_shape=[1, cached_pages])
+    pages = pl.tile.fillpad(raw_pages, pad_value=pl.PadValue.zero)
+    page_ids = pl.tile.gather(pages, safe_slots, gather_tmp)
+    cache_limit = pl.cast(cache_pages - 1, pl.INT32)
+    from_end = pl.add(pl.mul(page_ids, -1), cache_limit)
+    in_cache = pl.minimum(page_ids, from_end)
+    page_valid = pl.tile.cmps(pl.cast(in_cache, pl.FP32), 0.0, cmp_type=5)
+    offsets = pl.sub(logical, pl.shls(page_slots, 7))
+    physical = pl.add(pl.shls(page_ids, 7), offsets)
+    visible_rows = pl.tile.select(valid, physical, -1)
+    physical_rows = pl.tile.select(page_valid, visible_rows, -1)
+    order_ids = pl.tile.fillpad(safe_ids, pad_value=pl.PadValue.zero)
+    if c2a:
+        if use_scores:
+            order_ids = pl.tile.fillpad(physical, pad_value=pl.PadValue.zero)
+    order = pl.mul(pl.cast(order_ids, pl.FP32), -1.0)
+    order = pl.tile.select(valid, order, SORT_FLOOR)
+    order = pl.tile.select(page_valid, order, SORT_FLOOR)
+    sorted_pairs = pl.tile.sort32(order, pl.reinterpret_view(physical_rows, pl.UINT32))
+    sorted_pairs = pl.tile.mrgsort(sorted_pairs, block_len=64)
+    sorted_pairs = pl.tile.mrgsort(sorted_pairs, block_len=256)
+    rows = pl.tile.gather_mask(sorted_pairs, mask_pattern=pl.tile.MaskPattern.P1010, output_dtype=pl.INT32)
+    pl.store(rows, [token, 0], output)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1064,18 +1709,18 @@ def _select_paged_topk(
     ready: pl.Scalar[pl.TASK_ID],
     pool: pl.constexpr,
     c2a: pl.constexpr,
+    direct_short: pl.constexpr = False,
+    bf_scores: pl.constexpr = False,
 ):
     """Select paged rows with stable BF16 score and logical-position keys."""
     width = pl.tensor.dim(scores, 1)
-    table_width = pl.tensor.dim(table, 1)
     request_count = pl.tensor.dim(table, 0)
-    cached_pages = pl.min(table_width, TOPK_ORDER_WIDTH // 128)
     workers = pl.min(pl.min(48, num_tokens), pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="prefill_index_paged_topk", deps=[ready]) as selected:
         worker = pl.tile.get_block_idx()
         leaf_ids = pl.tile.arange(0, [1, LEAF], dtype=pl.INT32)
         # Bias the combined score and position into the positive normal FP32 range.
-        leaf_priority = pl.add(pl.mul(leaf_ids, -1), TOPK_ORDER_WIDTH - 1 + 8388608)
+        leaf_priority = pl.add(pl.mul(leaf_ids, -1), TOPK_KEY_BIAS)
         output_ids = pl.tile.arange(0, [1, INDEX_TOPK], dtype=pl.INT32)
         for token in pl.range(worker, num_tokens, workers):
             request = pl.read(requests, [token])
@@ -1087,6 +1732,8 @@ def _select_paged_topk(
             if length == 0:
                 empty = pl.tile.full([1, INDEX_TOPK], dtype=pl.INT32, value=-1)
                 pl.store(empty, [token, 0], output)
+            elif direct_short and length <= INDEX_TOPK:
+                _store_short_index_row(table, output, token, request, length, cache_pages)
             else:
                 chosen = output_ids
                 limit = pl.cast(pl.cast(length, pl.INT32), pl.FP32)
@@ -1095,9 +1742,21 @@ def _select_paged_topk(
                 if c2a:
                     use_scores = length > INDEX_TOPK
                 if use_scores:
-                    initial = _rank_paged_topk_leaf(scores, token, 0, length, leaf_ids, leaf_priority)
+                    if length <= TOPK_SHORT_LEAF:
+                        initial = _rank_paged_topk_leaf(
+                            scores, token, 0, length, leaf_ids, leaf_priority,
+                            leaf_size=TOPK_SHORT_LEAF, logical_base=0, local_priority=False, bf_scores=bf_scores,
+                        )
+                    else:
+                        initial = _rank_paged_topk_leaf(
+                            scores, token, 0, length, leaf_ids, leaf_priority,
+                            leaf_size=LEAF, logical_base=0, local_priority=False, bf_scores=bf_scores,
+                        )
                     for begin, (previous,) in pl.range(LEAF, length, LEAF, init_values=(initial,)):
-                        best = _rank_paged_topk_leaf(scores, token, begin, length, leaf_ids, leaf_priority)
+                        best = _rank_paged_topk_leaf(
+                            scores, token, begin, length, leaf_ids, leaf_priority,
+                            leaf_size=LEAF, logical_base=0, local_priority=False, bf_scores=bf_scores,
+                        )
                         merge_tmp = pl.create_tile([1, 2 * TOPK_PAIR_WIDTH], dtype=pl.FP32)
                         merged = pl.tile.mrgsort(previous, best, tmp=merge_tmp)
                         running = pl.yield_(pl.tile.slice(merged, [1, TOPK_PAIR_WIDTH], [0, 0]))
@@ -1105,44 +1764,194 @@ def _select_paged_topk(
                     chosen = pl.tile.gather_mask(running, mask_pattern=pl.tile.MaskPattern.P1010, output_dtype=pl.INT32)
                     valid = pl.tile.cmps(top_keys, 0.0, cmp_type=4)
 
-                safe_ids = pl.tile.select(valid, chosen, 0)
-                logical = safe_ids
-                gather_tmp = pl.create_tile([1, INDEX_TOPK], dtype=pl.INT32)
-                if pool:
-                    block_count = pl.tensor.dim(pool_ids, 1)
-                    raw_blocks = pl.load(pool_ids, [token, 0], [1, CANDIDATE_TOPK_BLOCKS], valid_shape=[1, block_count])
-                    blocks = pl.tile.fillpad(raw_blocks, pad_value=pl.PadValue.zero)
-                    block_lanes = pl.shrs(safe_ids, 3)
-                    block_ids = pl.tile.gather(blocks, block_lanes, gather_tmp)
-                    block_offsets = pl.sub(safe_ids, pl.shls(block_lanes, 3))
-                    logical = pl.add(pl.shls(block_ids, 3), block_offsets)
-                page_slots = pl.shrs(logical, 7)
-                max_page_slot = pl.cast(cached_pages - 1, pl.INT32)
-                safe_slots = pl.minimum(pl.maximum(page_slots, 0), max_page_slot)
-                raw_pages = pl.load(table, [request, 0], [1, TOPK_ORDER_WIDTH // 128], valid_shape=[1, cached_pages])
-                pages = pl.tile.fillpad(raw_pages, pad_value=pl.PadValue.zero)
-                page_ids = pl.tile.gather(pages, safe_slots, gather_tmp)
-                cache_limit = pl.cast(cache_pages - 1, pl.INT32)
-                from_end = pl.add(pl.mul(page_ids, -1), cache_limit)
-                in_cache = pl.minimum(page_ids, from_end)
-                page_valid = pl.tile.cmps(pl.cast(in_cache, pl.FP32), 0.0, cmp_type=5)
-                offsets = pl.sub(logical, pl.shls(page_slots, 7))
-                physical = pl.add(pl.shls(page_ids, 7), offsets)
-                visible_rows = pl.tile.select(valid, physical, -1)
-                physical_rows = pl.tile.select(page_valid, visible_rows, -1)
-                order_ids = pl.tile.fillpad(safe_ids, pad_value=pl.PadValue.zero)
-                if c2a:
-                    if use_scores:
-                        order_ids = pl.tile.fillpad(physical, pad_value=pl.PadValue.zero)
-                order = pl.mul(pl.cast(order_ids, pl.FP32), -1.0)
-                order = pl.tile.select(valid, order, SORT_FLOOR)
-                order = pl.tile.select(page_valid, order, SORT_FLOOR)
-                sorted_pairs = pl.tile.sort32(order, pl.reinterpret_view(physical_rows, pl.UINT32))
-                sorted_pairs = pl.tile.mrgsort(sorted_pairs, block_len=64)
-                sorted_pairs = pl.tile.mrgsort(sorted_pairs, block_len=256)
-                rows = pl.tile.gather_mask(sorted_pairs, mask_pattern=pl.tile.MaskPattern.P1010, output_dtype=pl.INT32)
-                pl.store(rows, [token, 0], output)
+                _store_index_rows(
+                    table, pool_ids, output, token, request, cache_pages, chosen, valid, use_scores,
+                    max_pages=TOPK_ORDER_WIDTH // 128, pool=pool, c2a=c2a,
+                )
     return selected
+
+
+@pl.jit.inline
+def _retie_topk_pairs(
+    pairs: pl.Tile[[1, TOPK_PAIR_WIDTH], pl.FP32],
+    priority: pl.Tile[[1, TOPK_PAIR_WIDTH], pl.INT32],
+    key_lanes: pl.Tile[[1, TOPK_PAIR_WIDTH // 8], pl.UINT8],
+):
+    bits = pl.reinterpret_view(pairs, pl.INT32)
+    rank = pl.shls(pl.shrs(bits, TOPK_ORDER_BITS), TOPK_ORDER_BITS)
+    ordered = pl.add(rank, priority)
+    live = pl.tile.cmps(pairs, 0.0, cmp_type=4)
+    keys = pl.tile.select(live, ordered, 0)
+    return pl.reinterpret_view(pl.tile.select(key_lanes, keys, bits), pl.FP32)
+
+
+@pl.jit.inline(auto_scope=False)
+def _stream_pool_row(
+    maxima: pl.Tensor, pool_state: pl.Tensor, ids: pl.Tensor, row: pl.Scalar[pl.INDEX],
+    begin: pl.Scalar[pl.INDEX], visible: pl.Scalar[pl.INDEX], final: pl.Scalar[pl.BOOL],
+    band_blocks: pl.Scalar[pl.INDEX], variable_band: pl.constexpr,
+):
+    """Merge a band of block maxima with the earlier candidate winners."""
+    capacity = pl.tensor.dim(ids, 1)
+    lanes = pl.tile.arange(0, [1, CANDIDATE_TOPK_BLOCKS], dtype=pl.INT32)
+    total = (visible + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE
+    block_begin = begin // CANDIDATE_BLOCK_SIZE
+    count = pl.min(band_blocks, pl.max(0, total - block_begin))
+    best = pl.tile.full([1, CANDIDATE_PAIR_WIDTH], dtype=pl.FP32, value=0.0)
+    if begin > 0:
+        best = pl.load(pool_state, [row, 0], [1, CANDIDATE_PAIR_WIDTH])
+    if count > 0:
+        raw = pl.load(maxima, [row, 0], [1, CANDIDATE_TOPK_BLOCKS], valid_shape=[1, count])
+        if variable_band:
+            # Real missing blocks rank at -1e30. Padding from a short band must
+            # rank below them so it cannot displace later logical block IDs.
+            capped = pl.maximum(raw, -1e30)
+            padded = pl.tile.fillpad(pl.set_validshape(capped, 1, count), pad_value=pl.PadValue.min)
+            floor = pl.tile.full([1, CANDIDATE_TOPK_BLOCKS], dtype=pl.FP32, value=SORT_FLOOR)
+        else:
+            padded = pl.tile.fillpad(raw, pad_value=pl.PadValue.min)
+            floor = pl.tile.full([1, CANDIDATE_TOPK_BLOCKS], dtype=pl.FP32, value=-1e30)
+        values = pl.maximum(floor, padded)
+        if total > block_begin and total - block_begin <= band_blocks:
+            pl.tile.write(values, [0, count - 1], 1e30)
+        logical = pl.add(lanes, pl.cast(block_begin, pl.INT32))
+        pairs = pl.tile.sort32(values, pl.reinterpret_view(logical, pl.UINT32))
+        pairs = pl.tile.mrgsort(pairs, block_len=64)
+        pairs = pl.tile.mrgsort(pairs, block_len=256)
+        pairs = pl.tile.mrgsort(pairs, block_len=1024)
+        if begin == 0:
+            best = pairs
+        else:
+            tmp = pl.create_tile([1, 2 * CANDIDATE_PAIR_WIDTH], dtype=pl.FP32)
+            merged = pl.tile.mrgsort(best, pairs, tmp=tmp)
+            best = pl.tile.slice(merged, [1, CANDIDATE_PAIR_WIDTH], [0, 0])
+    if final:
+        chosen = pl.tile.gather_mask(best, mask_pattern=pl.tile.MaskPattern.P1010, output_dtype=pl.INT32)
+        limit = pl.cast(pl.cast(pl.min(capacity, total), pl.INT32), pl.FP32)
+        live = pl.tile.cmps(pl.cast(lanes, pl.FP32), limit, cmp_type=2)
+        order = pl.tile.select(live, pl.mul(pl.cast(chosen, pl.FP32), -1.0), SORT_FLOOR)
+        logical_ids = pl.tile.select(live, chosen, -1)
+        ordered = pl.tile.sort32(order, pl.reinterpret_view(logical_ids, pl.UINT32))
+        ordered = pl.tile.mrgsort(ordered, block_len=64)
+        ordered = pl.tile.mrgsort(ordered, block_len=256)
+        ordered = pl.tile.mrgsort(ordered, block_len=1024)
+        indices = pl.tile.gather_mask(ordered, mask_pattern=pl.tile.MaskPattern.P1010, output_dtype=pl.INT32)
+        pl.store(pl.set_validshape(indices, 1, capacity), [row, 0], ids)
+    else:
+        pl.store(best, [row, 0], pool_state)
+    return ids
+
+
+@pl.jit.inline(auto_scope=False)
+def _update_stream_topk(
+    scores: pl.Tensor,
+    lengths: pl.Tensor,
+    state: pl.Tensor,
+    maxima: pl.Tensor, pool_state: pl.Tensor, pool_ids: pl.Tensor,
+    requests: pl.Tensor, table: pl.Tensor, output: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    key_begin: pl.Scalar[pl.INDEX],
+    positions: pl.Scalar[pl.INDEX], cache_pages: pl.Scalar[pl.INDEX], final: pl.Scalar[pl.BOOL],
+    scored: pl.Scalar[pl.TASK_ID],
+    previous: pl.Scalar[pl.TASK_ID],
+    c2a: pl.constexpr,
+    collect: pl.constexpr,
+    bf_scores: pl.constexpr,
+    variable_band: pl.constexpr = False,
+    finish_visible: pl.constexpr = False,
+):
+    """Fold one band of paged scores into the per-query Top-K state."""
+    width = pl.tensor.dim(scores, 1)
+    workers = pl.min(48, num_tokens)
+    with pl.spmd(workers, name_hint="prefill_index_stream_topk", deps=[scored, previous]) as updated:
+        worker = pl.tile.get_block_idx()
+        leaf_ids = pl.tile.arange(0, [1, LEAF], dtype=pl.INT32)
+        leaf_priority = pl.add(pl.mul(leaf_ids, -1), TOPK_KEY_BIAS)
+        pair_ids = pl.tile.arange(0, [1, TOPK_PAIR_WIDTH], dtype=pl.INT32)
+        lanes = pl.shrs(pair_ids, 1)
+        parity = pl.sub(pair_ids, pl.shls(lanes, 1))
+        key_lanes = pl.tile.cmps(pl.cast(parity, pl.FP32), 0.0, cmp_type=0)
+        # Earlier bands and leaves precede later ones on equal BF16 scores.
+        earlier = pl.add(pl.mul(lanes, -1), TOPK_PAIR_WIDTH - 1)
+        later = pl.sub(earlier, INDEX_TOPK)
+        for token in pl.range(worker, num_tokens, workers):
+            visible = pl.min(positions, pl.max(0, pl.read(lengths, [token])))
+            # In a ragged batch each row can publish on its own last visible band.
+            if not finish_visible or key_begin == 0 or visible > key_begin:
+                row_final = final
+                if finish_visible:
+                    row_final = final or visible <= key_begin + width
+                length = pl.min(width, pl.max(0, visible - key_begin))
+                if c2a:
+                    if visible <= INDEX_TOPK:
+                        length = pl.cast(0, pl.INDEX)
+                initial = pl.tile.full([1, TOPK_PAIR_WIDTH], dtype=pl.FP32, value=0.0)
+                for begin, (prior,) in pl.range(0, length, LEAF, init_values=(initial,)):
+                    if collect:
+                        cols = pl.min(LEAF, length - begin)
+                        samples = pl.load(scores, [token, begin], [1, LEAF], valid_shape=[1, cols])
+                        expanded = pl.tile.fillpad(pl.cast(samples, pl.FP32), pad_value=pl.PadValue.min)
+                        peaks = _pair_max(_pair_max(_pair_max(expanded)))
+                        blocks = (cols + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE
+                        pl.store(pl.set_validshape(peaks, 1, blocks), [token, begin // CANDIDATE_BLOCK_SIZE], maxima)
+                        fresh = _rank_index_live_leaf(expanded, leaf_ids, leaf_priority, begin, cols, key_begin, False, LEAF)
+                    else:
+                        fresh = _rank_paged_topk_leaf(
+                            scores, token, begin, length, leaf_ids, leaf_priority,
+                            leaf_size=LEAF, logical_base=key_begin, local_priority=False, bf_scores=bf_scores,
+                        )
+                    # All positions in this band fit the 14-bit secondary key.
+                    # Preserve that key while merging leaves, including ties.
+                    temporary = pl.create_tile([1, 2 * TOPK_PAIR_WIDTH], dtype=pl.FP32)
+                    merged = pl.tile.mrgsort(prior, fresh, tmp=temporary)
+                    band_best = pl.yield_(pl.tile.slice(merged, [1, TOPK_PAIR_WIDTH], [0, 0]))
+                running = band_best
+                if key_begin > 0:
+                    prior = pl.load(state, [token, 0], [1, TOPK_PAIR_WIDTH])
+                    left = _retie_topk_pairs(prior, earlier, key_lanes)
+                    right = _retie_topk_pairs(band_best, later, key_lanes)
+                    temporary = pl.create_tile([1, 2 * TOPK_PAIR_WIDTH], dtype=pl.FP32)
+                    merged = pl.tile.mrgsort(left, right, tmp=temporary)
+                    running = pl.tile.slice(merged, [1, TOPK_PAIR_WIDTH], [0, 0])
+                if row_final:
+                    _publish_stream_row(running, table, requests, output, token, visible, cache_pages, c2a=c2a)
+                else:
+                    pl.store(running, [token, 0], state)
+                if not c2a:
+                    blocks_per_band = CANDIDATE_TOPK_BLOCKS
+                    if variable_band:
+                        blocks_per_band = pl.min(CANDIDATE_TOPK_BLOCKS, width // CANDIDATE_BLOCK_SIZE)
+                    _stream_pool_row(maxima, pool_state, pool_ids, token, key_begin, visible, row_final, blocks_per_band, variable_band)
+    return updated
+
+
+@pl.jit.inline
+def _publish_stream_row(
+    pairs: pl.Tile[[1, TOPK_PAIR_WIDTH], pl.FP32], table: pl.Tensor, requests: pl.Tensor, output: pl.Tensor,
+    token: pl.Scalar[pl.INDEX], length: pl.Scalar[pl.INDEX], cache_pages: pl.Scalar[pl.INDEX], c2a: pl.constexpr,
+):
+    """Map the final band winners directly from the ranking tile to physical rows."""
+    request = pl.read(requests, [token])
+    if length == 0 or request < 0 or request >= pl.tensor.dim(table, 0):
+        empty = pl.tile.full([1, INDEX_TOPK], dtype=pl.INT32, value=-1)
+        pl.store(empty, [token, 0], output)
+    else:
+        lanes = pl.tile.arange(0, [1, INDEX_TOPK], dtype=pl.INT32)
+        chosen = lanes
+        limit = pl.cast(pl.cast(length, pl.INT32), pl.FP32)
+        valid = pl.tile.cmps(pl.cast(lanes, pl.FP32), limit, cmp_type=2)
+        use_scores = True
+        if c2a:
+            use_scores = length > INDEX_TOPK
+        if use_scores:
+            keys = pl.tile.gather_mask(pairs, mask_pattern=pl.tile.MaskPattern.P0101)
+            chosen = pl.tile.gather_mask(pairs, mask_pattern=pl.tile.MaskPattern.P1010, output_dtype=pl.INT32)
+            valid = pl.tile.cmps(keys, 0.0, cmp_type=4)
+        _store_index_rows(
+            table, output, output, token, request, cache_pages, chosen, valid, use_scores,
+            max_pages=TOPK_CACHED_PAGES, pool=False, c2a=c2a,
+        )
+    return output
 
 
 @pl.jit.inline
@@ -1275,7 +2084,934 @@ def clear_inactive_index_pool(
 
 
 @pl.jit.inline(auto_scope=False)
-def prefill_indexer(
+def _stream_ordered_index(
+    query: pl.Tensor,
+    weights: pl.Tensor,
+    cache: pl.Tensor,
+    cache_scale: pl.Tensor,
+    decoded_keys: pl.Tensor,
+    table: pl.Tensor,
+    requests: pl.Tensor,
+    lengths: pl.Tensor,
+    pool_ids: pl.Tensor,
+    pool_counts: pl.Tensor,
+    output: pl.Tensor,
+    count: pl.Scalar[pl.INT32],
+    width: pl.Scalar[pl.INDEX],
+    maximum_visible: pl.Scalar[pl.INDEX],
+    cache_pages: pl.Scalar[pl.INDEX],
+    request: pl.Scalar[pl.INDEX],
+    decoded_until: pl.Scalar[pl.INDEX],
+    prefix_ready: pl.Scalar[pl.TASK_ID],
+    cache_ready: pl.Scalar[pl.TASK_ID],
+    ready: pl.Scalar[pl.TASK_ID],
+    c2a: pl.constexpr,
+    dense_scores: pl.constexpr,
+    score_type: pl.constexpr,
+):
+    """Pipeline score bands and retain Top-K state and block maxima."""
+    rows = pl.tensor.dim(weights, 0)
+    bank_rows = rows
+    if dense_scores:
+        bank_rows = (rows + 3) // 4 * 4
+    scores = pl.create_tensor([2 * bank_rows, INDEX_BAND_TILE], dtype=score_type)
+    state = pl.create_tensor([rows, TOPK_PAIR_WIDTH], dtype=pl.FP32)
+    block_cols = 1
+    pair_cols = 1
+    if not c2a:
+        block_cols = INDEX_BAND_TILE // CANDIDATE_BLOCK_SIZE
+        pair_cols = CANDIDATE_PAIR_WIDTH
+    block_scores = pl.create_tensor([2 * rows, block_cols], dtype=pl.FP32)
+    pool_state = pl.create_tensor([rows, pair_cols], dtype=pl.FP32)
+    bank_ready = pl.array.create(2, pl.TASK_ID)
+    bank_ready[0] = ready
+    bank_ready[1] = ready
+    rank_ready = pl.array.create(1, pl.TASK_ID)
+    rank_ready[0] = ready
+    decode_ready = pl.array.create(1, pl.TASK_ID)
+    decode_ready[0] = prefix_ready
+    coefficients = pl.create_tensor([bank_rows * INDEX_H, INDEX_H], dtype=pl.BF16)
+    reducer = pl.create_tensor([16, 4 * INDEX_H], dtype=pl.BF16)
+    if dense_scores:
+        factors_ready = _prepare_band_weights(weights, coefficients, reducer, count, ready, paired=False)
+        bank_ready[0] = factors_ready
+        bank_ready[1] = factors_ready
+    for key_begin in pl.range(0, pl.max(1, maximum_visible), INDEX_BAND_TILE):
+        with pl.scope():
+            slot = key_begin // INDEX_BAND_TILE % 2
+            cols = pl.min(width - key_begin, INDEX_BAND_TILE)
+            if dense_scores:
+                cols = (cols + 255) // 256 * 256
+            band = pl.slice(scores, [bank_rows, cols], [slot * bank_rows, 0])
+            maxima = pl.slice(block_scores, [rows, block_cols], [slot * rows, 0])
+            key_rows = pl.min(INDEX_BAND_TILE, pl.tensor.dim(decoded_keys, 0) - key_begin)
+            keys = pl.slice(decoded_keys, [key_rows, INDEX_DIM], [key_begin, 0])
+            bank_entry = bank_ready[slot]
+            prior_rank = rank_ready[0]
+            decoded = decode_ready[0]
+            band_ready = pl.system.task_dummy(deps=[bank_entry, decoded])
+            if dense_scores:
+                scored = _score_dense_band(query, coefficients, reducer, keys, requests, lengths, band, count,
+                                           0, band_ready, key_begin, skip_short=c2a, packed=False, paired=False, stagger=False)
+            else:
+                scored = _score_ordered_index_queries(
+                    query, weights, keys, table, requests, lengths, band, maxima,
+                    count, band_ready, cache_pages, key_begin, c2a=c2a, collect_blocks=not c2a,
+                )
+            next_begin = key_begin + INDEX_BAND_TILE
+            if next_begin < maximum_visible and next_begin >= decoded_until:
+                next_rows = pl.min(INDEX_BAND_TILE, pl.tensor.dim(decoded_keys, 0) - next_begin)
+                destination = pl.slice(decoded_keys, [next_rows, INDEX_DIM], [next_begin, 0])
+                decode_ready[0] = _decode_index_pages(cache, cache_scale, table, destination, next_begin, cache_ready, 1, request, packed_pages=False, packed_slots=0)
+            ranked = _update_stream_topk(
+                pl.slice(band, [rows, cols], [0, 0]), lengths, state, maxima, pool_state, pool_ids, requests, table, output,
+                count, key_begin, width, cache_pages, next_begin >= maximum_visible, scored, prior_rank, c2a=c2a,
+                collect=dense_scores and not c2a, bf_scores=dense_scores, variable_band=False, finish_visible=False,
+            )
+            rank_ready[0] = ranked
+            bank_ready[slot] = ranked
+    final_rank = rank_ready[0]
+    selected = final_rank
+    if not c2a:
+        selected = _publish_pool_counts(lengths, pool_counts, rows, count, width, pl.tensor.dim(pool_ids, 1), final_rank)
+    return selected
+
+
+@pl.jit.inline(auto_scope=False)
+def _scan_request_lengths(lengths: pl.Tensor, first: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INT32],
+                          limit: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID]):
+    """Reduce each tile to its maximum history and first query needing scores."""
+    tiles = (rows + 255) // 256
+    summary = pl.create_tensor([tiles, 16], dtype=pl.INT32)
+    flat = pl.reshape(lengths, [1, pl.tensor.dim(lengths, 0)])
+    workers = pl.min(tiles, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="prefill_index_request_lengths", deps=[ready]):
+        priorities = pl.sub(pl.tile.full([1, 256], dtype=pl.FP32, value=256.0),
+                            pl.cast(pl.tile.arange(0, [1, 256], dtype=pl.INT32), pl.FP32))
+        for tile in pl.range(pl.tile.get_block_idx(), tiles, workers):
+            begin = tile * 256
+            valid = pl.min(256, rows - begin)
+            raw = pl.load(flat, [0, first + begin], [1, 256], valid_shape=[1, valid])
+            values = pl.cast(pl.tile.fillpad(raw, pad_value=pl.PadValue.zero), pl.FP32)
+            peaks = pl.col_max(pl.reshape(values, [32, 8]))
+            ranked = pl.tile.cmps(values, pl.cast(pl.cast(limit, pl.INT32), pl.FP32), cmp_type=4)
+            ranks = pl.col_max(pl.reshape(pl.tile.select(ranked, priorities, 0.0), [32, 8]))
+            max_len = pl.cast(0, pl.INT32)
+            rank = pl.cast(0, pl.INT32)
+            for lane in pl.unroll(8):
+                max_len = pl.max(max_len, pl.cast(pl.tile.read(peaks, [0, lane]), pl.INT32))
+                rank = pl.max(rank, pl.cast(pl.tile.read(ranks, [0, lane]), pl.INT32))
+            prefix = 256 - rank
+            # Each worker publishes one complete cache line for its tile.
+            record = pl.tile.full([1, 16], dtype=pl.INT32, value=0)
+            pl.tile.write(record, [0, 0], max_len)
+            pl.tile.write(record, [0, 1], pl.cast(begin + prefix, pl.INT32))
+            pl.store(record, [tile, 0], summary)
+    maximum = pl.cast(0, pl.INDEX)
+    short_rows = pl.cast(rows, pl.INDEX)
+    for tile in pl.range(tiles):
+        maximum = pl.max(maximum, pl.read(summary, [tile, 0]))
+        candidate = pl.read(summary, [tile, 1])
+        if candidate < (tile + 1) * 256:
+            short_rows = pl.min(short_rows, candidate)
+    return maximum, short_rows
+
+
+@pl.jit.inline(auto_scope=False)
+def _index_request_run(
+    x: pl.Tensor,
+    latent_payload: pl.Tensor,
+    latent_scales: pl.Tensor,
+    request_ids: pl.Tensor,
+    lengths: pl.Tensor,
+    cache: pl.Tensor,
+    cache_scale: pl.Tensor,
+    table: pl.Tensor,
+    cos: pl.Tensor,
+    sin: pl.Tensor,
+    query_weight: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.INT8],
+    query_weight_scale: pl.Tensor,
+    weight_projection: pl.Tensor[[D, INDEX_H], pl.BF16, pl.ND],
+    pool_ids: pl.Tensor,
+    pool_counts: pl.Tensor,
+    output: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    ready: pl.Scalar[pl.TASK_ID],
+    first: pl.Scalar[pl.INDEX],
+    request: pl.Scalar[pl.INDEX],
+    request_max: pl.Scalar[pl.INT32],
+    pool: pl.constexpr,
+    c2a: pl.constexpr,
+):
+    """Prepare queries, score bounded chunks, and select sparse cache rows."""
+    request_slots = pl.tensor.dim(table, 0)
+    pages = pl.tensor.dim(table, 1)
+    candidate_capacity = pl.min(pl.tensor.dim(pool_ids, 1), CANDIDATE_TOPK_BLOCKS)
+    short_limit = pl.cast(INDEX_TOPK, pl.INDEX)
+    if not c2a:
+        short_limit = pl.min(short_limit, candidate_capacity * CANDIDATE_BLOCK_SIZE)
+    short_count = pl.cast(0, pl.INDEX)
+    visible = pages * 128
+    if request_slots > 1 or pages > INDEX_STREAM_KEYS // 128 or (not pool and pages * 128 > short_limit):
+        # A graph sized for 1M may be serving the first short prompt chunk.
+        # Decode and rank only the page prefix visible to at least one active query.
+        visible = pl.cast(0, pl.INDEX)
+        if not pool:
+            short_count = pl.cast(num_tokens, pl.INDEX)
+        # The packed-request pass already knows the peak. If every row
+        # bypasses scoring, it also determines the entire short prefix.
+        if request_slots > 1 and (pool or request_max <= short_limit):
+            visible = pl.cast(request_max, pl.INDEX)
+        elif not pool and num_tokens >= 256:
+            visible, short_count = _scan_request_lengths(lengths, first, num_tokens, short_limit, ready)
+        else:
+            for token in pl.range(first, first + num_tokens):
+                row_length = pl.read(lengths, [token])
+                visible = pl.max(visible, row_length)
+                if not pool:
+                    if row_length > short_limit:
+                        short_count = pl.min(short_count, token - first)
+        pages = pl.max(1, pl.min(pages, (visible + 127) // 128))
+    history_width = pages * 128
+    if not pool and history_width <= short_limit:
+        short_count = pl.cast(num_tokens, pl.INDEX)
+    width = history_width
+    reuse_scores = pl.cast(False, pl.BOOL)
+    if pool:
+        max_blocks = pl.cast(0, pl.INDEX)
+        for token in pl.range(first, first + num_tokens):
+            max_blocks = pl.max(max_blocks, pl.read(pool_counts, [token]))
+        width = pl.max(1, pl.min(max_blocks, pl.tensor.dim(pool_ids, 1))) * CANDIDATE_BLOCK_SIZE
+        reuse_scores = history_width <= TOPK_ORDER_WIDTH and width * num_tokens >= history_width
+    width = (width + 127) // 128 * 128
+    completion = pl.array.create(1, pl.TASK_ID)
+    completion[0] = ready
+    direct_pool = pl.array.create(1, pl.TASK_ID)
+    direct_pool[0] = ready
+    short_output = pl.array.create(1, pl.TASK_ID)
+    short_output[0] = ready
+    all_blocks_fit = width <= candidate_capacity * CANDIDATE_BLOCK_SIZE
+    if not pool and not c2a:
+        if num_tokens > 0 and all_blocks_fit:
+            direct_pool[0] = _publish_all_candidate_blocks(lengths, pool_ids, pool_counts, num_tokens, width, ready, first)
+    if not pool and short_count > 0:
+        workers = pl.min(short_count, pl.system.available_aiv_count())
+        with pl.spmd(workers, name_hint="prefill_index_short_rows", deps=[ready]) as short_ready:
+            for relative in pl.range(pl.tile.get_block_idx(), short_count, workers):
+                token = first + relative
+                slot = pl.read(request_ids, [token])
+                length = pl.min(history_width, pl.max(0, pl.read(lengths, [token])))
+                _store_short_index_row(table, output, token, slot, length, pl.tensor.dim(cache, 0))
+        short_output[0] = short_ready
+        if not c2a:
+            if not all_blocks_fit:
+                direct_pool[0] = _publish_all_candidate_blocks(
+                    lengths, pool_ids, pool_counts, pl.cast(short_count, pl.INT32), short_limit, ready, first,
+                )
+    if num_tokens > short_count:
+        streaming = width > INDEX_STREAM_KEYS and width <= TOPK_CACHED_PAGES * 128
+        cache_pages = pl.tensor.dim(cache, 0)
+        clean_pages = False
+        if not pool and streaming:
+            clean_pages = True
+            for page_slot in pl.range(pages):
+                page_id = pl.read(table, [request, page_slot])
+                if page_id < 0 or page_id >= cache_pages:
+                    clean_pages = False
+            if request_slots == 1:
+                for row_check in pl.range(first, first + num_tokens):
+                    if pl.read(request_ids, [row_check]) != request:
+                        clean_pages = False
+            elif pl.read(request_ids, [first]) != request:
+                clean_pages = False
+        decoded_rows = (pages + 1) // 2 * 256
+        if pool and not reuse_scores:
+            decoded_rows = 1
+        decoded_keys = pl.create_tensor([decoded_rows, INDEX_DIM], dtype=pl.BF16)
+        if (not pool and not streaming) or reuse_scores:
+            decode_entry = completion[0]
+            completion[0] = _decode_index_pages(cache, cache_scale, table, decoded_keys, 0, decode_entry, 1, request, packed_pages=False, packed_slots=0)
+        decoded_until = pl.cast(0, pl.INDEX)
+        prefix = pl.array.create(1, pl.TASK_ID)
+        prefix[0] = ready
+        if not pool and streaming:
+            prefix_rows = pl.min(INDEX_BAND_TILE, decoded_rows)
+            prefix_keys = pl.slice(decoded_keys, [prefix_rows, INDEX_DIM], [0, 0])
+            prefix[0] = _decode_index_pages(cache, cache_scale, table, prefix_keys, 0, ready, 1, request, packed_pages=False, packed_slots=0)
+            decoded_until = pl.cast(INDEX_BAND_TILE, pl.INDEX)
+        active = pl.cast(num_tokens, pl.INDEX) - short_count
+        score_width = width
+        chunk = pl.min(active, pl.max(1, INDEX_MAX_LOGITS_BYTES // (score_width * 4)))
+        if not pool and streaming:
+            chunk = pl.min(active, INDEX_STREAM_QUERIES)
+            score_width = TOPK_PAIR_WIDTH
+        elif pool:
+            chunk = pl.min(chunk, INDEX_POOL_QUERY_TILE)
+        elif chunk < active and chunk >= INDEX_SCORE_SHARED_QUERIES:
+            # Align full score chunks to the shared-query tile.
+            chunk = chunk // INDEX_SCORE_SHARED_QUERIES * INDEX_SCORE_SHARED_QUERIES
+        scores = pl.create_tensor([chunk, score_width], dtype=pl.FP32)
+        # The history width can split one request into several score chunks.
+        # Reuse its Q and head weights across those chunks when the scratch fits.
+        resident = not pool and chunk < active and 128 <= active and active <= INDEX_RESIDENT_QUERY_ROWS
+        prepared_rows = chunk
+        if resident:
+            prepared_rows = active
+        padded_rows = (prepared_rows + INDEX_SCORE_SHARED_QUERIES - 1) // INDEX_SCORE_SHARED_QUERIES * INDEX_SCORE_SHARED_QUERIES
+        query_buffer = pl.create_tensor([padded_rows, INDEX_QUERY_WIDTH], dtype=pl.BF16)
+        weight_buffer = pl.create_tensor([prepared_rows, INDEX_H], dtype=pl.BF16)
+        query_ready = pl.array.create(1, pl.TASK_ID)
+        query_ready[0] = ready
+        if resident:
+            start = first + short_count
+            resident_query = pl.slice(query_buffer, [active, INDEX_QUERY_WIDTH], [0, 0])
+            resident_q_tid, resident_w_tid = prepare_prefill_index_query(
+                pl.slice(x, [active, D], [start, 0]), pl.slice(latent_payload, [active, Q_LORA], [start, 0]),
+                pl.slice(latent_scales, [active, 1], [start, 0]), query_weight, query_weight_scale, weight_projection,
+                pl.slice(cos, [active, ROPE_DIM // 2], [start, 0]), pl.slice(sin, [active, ROPE_DIM // 2], [start, 0]),
+                resident_query, pl.slice(weight_buffer, [active, INDEX_H], [0, 0]), pl.cast(active, pl.INT32), ready,
+            )
+            query_ready[0] = pl.system.task_dummy(deps=[resident_q_tid, resident_w_tid])
+        for offset in pl.range(0, active, chunk):
+            with pl.scope():
+                begin = first + short_count + offset
+                rows = pl.min(chunk, active - offset)
+                count = pl.cast(rows, pl.INT32)
+                chunk_requests = pl.slice(request_ids, [rows], [begin])
+                chunk_lengths = pl.slice(lengths, [rows], [begin])
+                capacity = pl.tensor.dim(pool_ids, 1)
+                chunk_pool = pl.slice(pool_ids, [rows, capacity], [begin, 0])
+                chunk_counts = pl.slice(pool_counts, [rows], [begin])
+                chunk_output = pl.slice(output, [rows, INDEX_TOPK], [begin, 0])
+                chunk_scores = pl.slice(scores, [rows, score_width], [0, 0])
+                source_row = pl.cast(0, pl.INDEX)
+                if resident:
+                    source_row = offset
+                query_rows = (rows + INDEX_SCORE_SHARED_QUERIES - 1) // INDEX_SCORE_SHARED_QUERIES * INDEX_SCORE_SHARED_QUERIES
+                query = pl.slice(query_buffer, [query_rows, INDEX_QUERY_WIDTH], [source_row, 0])
+                weights = pl.slice(weight_buffer, [rows, INDEX_H], [source_row, 0])
+                maximum_visible = pl.cast(0, pl.INDEX)
+                if streaming or c2a:
+                    if not pool and rows == active:
+                        maximum_visible = visible
+                    else:
+                        for token in pl.range(rows):
+                            maximum_visible = pl.max(maximum_visible, pl.read(chunk_lengths, [token]))
+                    maximum_visible = pl.min(maximum_visible, width)
+                chunk_ready = completion[0]
+                scoring = pl.array.create(1, pl.TASK_ID)
+                scoring[0] = chunk_ready
+                if not c2a or maximum_visible > INDEX_TOPK:
+                    if not resident:
+                        live_query = pl.slice(query, [rows, INDEX_QUERY_WIDTH], [0, 0])
+                        query_tid, weights_tid = prepare_prefill_index_query(
+                            pl.slice(x, [rows, D], [begin, 0]), pl.slice(latent_payload, [rows, Q_LORA], [begin, 0]),
+                            pl.slice(latent_scales, [rows, 1], [begin, 0]), query_weight, query_weight_scale,
+                            weight_projection, pl.slice(cos, [rows, ROPE_DIM // 2], [begin, 0]),
+                            pl.slice(sin, [rows, ROPE_DIM // 2], [begin, 0]), live_query, weights, count, chunk_ready,
+                        )
+                        query_ready[0] = pl.system.task_dummy(deps=[query_tid, weights_tid])
+                    prepared = pl.system.task_dummy(deps=[query_ready[0], chunk_ready])
+                    if not pool and streaming:
+                        if clean_pages and count >= 4:
+                            scoring[0] = _stream_ordered_index(
+                                query, weights, cache, cache_scale, decoded_keys, table, chunk_requests, chunk_lengths,
+                                chunk_pool, chunk_counts, chunk_output, count, width, maximum_visible, cache_pages,
+                                request, decoded_until, prefix[0], ready, prepared, c2a=c2a, dense_scores=True, score_type=pl.BF16,
+                            )
+                        else:
+                            scoring[0] = _stream_ordered_index(
+                                query, weights, cache, cache_scale, decoded_keys, table, chunk_requests, chunk_lengths,
+                                chunk_pool, chunk_counts, chunk_output, count, width, maximum_visible, cache_pages,
+                                request, decoded_until, prefix[0], ready, prepared, c2a=c2a, dense_scores=False, score_type=pl.FP32,
+                            )
+                    elif pool:
+                        if reuse_scores:
+                            dense = pl.create_tensor([rows, history_width], dtype=pl.FP32)
+                            dense_ready = _score_ordered_index_queries(
+                                query, weights, decoded_keys, table, chunk_requests, chunk_lengths, dense, dense,
+                                count, prepared, cache_pages, 0, c2a=False, collect_blocks=False,
+                            )
+                            scoring[0] = _gather_pool_scores(
+                                dense, chunk_pool, chunk_counts, chunk_lengths, chunk_scores, count, dense_ready,
+                            )
+                        else:
+                            compact_pages = width // 128
+                            valid_keys = pl.create_tensor([rows, width], dtype=pl.FP32)
+                            compact = pl.create_tensor([rows * compact_pages * 128, INDEX_DIM], dtype=pl.BF16)
+                            compact_table = pl.create_tensor([rows, compact_pages], dtype=pl.INT32)
+                            compact_requests = pl.create_tensor([rows], dtype=pl.INT32)
+                            compact_lengths = pl.create_tensor([rows], dtype=pl.INT32)
+                            compact_ready = _compact_pool_cache(
+                                cache, cache_scale, table, chunk_requests, chunk_lengths, chunk_pool, chunk_counts,
+                                compact, valid_keys, compact_table, compact_requests, compact_lengths, count, prepared,
+                            )
+                            general_tid = _prefill_index_scores(
+                                query, weights, compact, compact_table,
+                                compact_requests, compact_lengths, chunk_scores, valid_keys,
+                                count, compact_ready,
+                                tile_n=128, query_tile=1, skip_short=False, head_rows=INDEX_H,
+                                materialize_padding=False,
+                                ordered_keys=False, physical_pages=0, key_begin=0, compact=True, collect_blocks=False, packed_pages=False,
+                            )
+                            scoring[0] = general_tid
+                    else:
+                        scoring[0] = _score_ordered_index_queries(
+                            query, weights, decoded_keys, table, chunk_requests, chunk_lengths,
+                            chunk_scores, chunk_scores, count, prepared, cache_pages, 0, c2a=c2a, collect_blocks=False,
+                        )
+                score_ready = scoring[0]
+                selection = pl.array.create(1, pl.TASK_ID)
+                selection[0] = score_ready
+                if not pool and streaming:
+                    if c2a and maximum_visible <= INDEX_TOPK:
+                        selection[0] = _select_paged_topk(
+                            chunk_scores, chunk_lengths, chunk_requests, table, chunk_pool, chunk_counts,
+                            cache_pages, chunk_output, count, score_ready, pool=False, c2a=True, direct_short=False, bf_scores=False,
+                        )
+                elif width <= TOPK_ORDER_WIDTH and pages <= TOPK_ORDER_WIDTH // 128:
+                    selected = _select_paged_topk(
+                        chunk_scores, chunk_lengths, chunk_requests, table, chunk_pool, chunk_counts,
+                        pl.tensor.dim(cache, 0), chunk_output, count, score_ready, pool=pool, c2a=c2a, direct_short=False, bf_scores=False,
+                    )
+                    selection[0] = selected
+                elif c2a:
+                    selected = _select_c2a_topk(chunk_scores, chunk_lengths, chunk_requests,
+                                              table, pl.tensor.dim(cache, 0), chunk_output, count, score_ready)
+                    selection[0] = selected
+                else:
+                    selected = _select_c1a_topk(
+                        chunk_scores, chunk_lengths, chunk_requests, table,
+                        chunk_pool, chunk_counts, chunk_output, count, score_ready, pool=pool,
+                    )
+                    selection[0] = selected
+                if not pool and streaming:
+                    decoded_bands = (maximum_visible + INDEX_BAND_TILE - 1) // INDEX_BAND_TILE
+                    if not c2a or maximum_visible > INDEX_TOPK:
+                        decoded_until = pl.max(decoded_until, decoded_bands * INDEX_BAND_TILE)
+                topk_ready = selection[0]
+                completion[0] = topk_ready
+                if not pool and not c2a:
+                    if not streaming and not all_blocks_fit:
+                        sorted_pool = select_candidate_block_pool(chunk_scores, chunk_lengths, chunk_pool,
+                                                                  chunk_counts, count, score_ready)
+                        completion[0] = pl.system.task_dummy(deps=[topk_ready, sorted_pool])
+    if not pool:
+        if short_count > 0:
+            completion[0] = pl.system.task_dummy(deps=[completion[0], short_output[0]])
+        if not c2a and (all_blocks_fit or short_count > 0):
+            completion[0] = pl.system.task_dummy(deps=[completion[0], direct_pool[0]])
+    return completion[0]
+
+
+@pl.jit.inline(auto_scope=False)
+def _index_fragmented_request(
+    x: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor, requests: pl.Tensor, lengths: pl.Tensor,
+    cache: pl.Tensor, cache_scale: pl.Tensor, table: pl.Tensor,
+    cos: pl.Tensor, sin: pl.Tensor, wq: pl.Tensor, wscale: pl.Tensor, wp: pl.Tensor,
+    ids: pl.Tensor, counts: pl.Tensor, output: pl.Tensor,
+    rows: pl.Scalar[pl.INDEX], first: pl.Scalar[pl.INDEX], end: pl.Scalar[pl.INDEX],
+    request: pl.Scalar[pl.INDEX], slots: pl.Scalar[pl.INDEX], request_max: pl.Scalar[pl.INT32],
+    ready: pl.Scalar[pl.TASK_ID],
+    pool: pl.constexpr, c2a: pl.constexpr,
+):
+    """Score the noncontiguous rows of one request in stable packed order."""
+    capacity = pl.tensor.dim(ids, 1)
+    row_map = pl.create_tensor([rows], dtype=pl.INT32)
+    packed_requests = pl.create_tensor([rows], dtype=pl.INT32)
+    packed_lengths = pl.create_tensor([rows], dtype=pl.INT32)
+    packed_scales = pl.create_tensor([rows, 1], dtype=pl.FP32)
+    packed_counts = pl.create_tensor([rows], dtype=pl.INT32)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_index_request_map", deps=[ready]) as mapped:
+        dest = pl.cast(0, pl.INDEX)
+        for source in pl.range(first, end):
+            slot = pl.read(requests, [source])
+            if slot == request or (request == slots and (slot < 0 or slot >= slots)):
+                pl.write(row_map, [dest], pl.cast(source, pl.INT32))
+                pl.write(packed_requests, [dest], slot)
+                pl.write(packed_lengths, [dest], pl.read(lengths, [source]))
+                pl.write(packed_scales, [dest, 0], pl.read(scales, [source, 0]))
+                if pool:
+                    pl.write(packed_counts, [dest], pl.read(counts, [source]))
+                dest = dest + 1
+    packed_x = pl.create_tensor([rows, D], dtype=pl.BF16)
+    packed_payload = pl.create_tensor([rows, Q_LORA], dtype=pl.INT8)
+    packed_cos = pl.create_tensor([rows, ROPE_DIM // 2], dtype=pl.FP32)
+    packed_sin = pl.create_tensor([rows, ROPE_DIM // 2], dtype=pl.FP32)
+    packed_ids = pl.create_tensor([rows, capacity], dtype=pl.INT32)
+    workers = pl.min(48, rows)
+    with pl.spmd(workers, name_hint="prefill_index_request_gather", deps=[mapped]) as gathered:
+        for row in pl.range(pl.tile.get_block_idx(), rows, workers):
+            source = pl.cast(pl.read(row_map, [row]), pl.INDEX)
+            pl.store(pl.load(x, [source, 0], [1, D]), [row, 0], packed_x)
+            pl.store(pl.load(payload, [source, 0], [1, Q_LORA]), [row, 0], packed_payload)
+            pl.store(pl.load(cos, [source, 0], [1, ROPE_DIM // 2]), [row, 0], packed_cos)
+            pl.store(pl.load(sin, [source, 0], [1, ROPE_DIM // 2]), [row, 0], packed_sin)
+            if pool:
+                block_ids = pl.load(ids, [source, 0], [1, CANDIDATE_TOPK_BLOCKS], valid_shape=[1, capacity])
+                pl.store(block_ids, [row, 0], packed_ids)
+    selected = pl.create_tensor([rows, INDEX_TOPK], dtype=pl.INT32)
+    finished = _index_request_run(
+        packed_x, packed_payload, packed_scales, packed_requests, packed_lengths, cache, cache_scale, table,
+        packed_cos, packed_sin, wq, wscale, wp, packed_ids, packed_counts, selected,
+        pl.cast(rows, pl.INT32), gathered, 0, pl.min(request, slots - 1), request_max, pool=pool, c2a=c2a,
+    )
+    return _restore_index_rows(
+        row_map, selected, packed_ids, packed_counts, output, ids, counts, rows, finished,
+        publish_pool=not pool and not c2a,
+    )
+
+
+@pl.jit.inline(auto_scope=False)
+def _restore_index_rows(
+    row_map: pl.Tensor, selected: pl.Tensor, selected_ids: pl.Tensor, selected_counts: pl.Tensor,
+    output: pl.Tensor, ids: pl.Tensor, counts: pl.Tensor,
+    rows: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID], publish_pool: pl.constexpr,
+):
+    """Scatter physical indices and published candidate rows to their packed-batch positions."""
+    capacity = pl.tensor.dim(ids, 1)
+    workers = pl.min(48, rows)
+    with pl.spmd(workers, name_hint="prefill_index_request_scatter", deps=[ready]) as scattered:
+        for row in pl.range(pl.tile.get_block_idx(), rows, workers):
+            dest = pl.read(row_map, [row])
+            pl.store(pl.load(selected, [row, 0], [1, INDEX_TOPK]), [dest, 0], output)
+            if publish_pool:
+                block_ids = pl.load(selected_ids, [row, 0], [1, CANDIDATE_TOPK_BLOCKS], valid_shape=[1, capacity])
+                pl.store(block_ids, [dest, 0], ids)
+    if publish_pool:
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_index_request_counts", deps=[scattered]) as published:
+            for row in pl.range(rows):
+                dest = pl.read(row_map, [row])
+                pl.write(counts, [dest], pl.read(selected_counts, [row]))
+        scattered = published
+    return scattered
+
+
+@pl.jit.inline(auto_scope=False)
+def _packed_pages_present(table: pl.Tensor, pages: pl.Scalar[pl.INDEX], width: pl.Scalar[pl.INDEX],
+                          ready: pl.Scalar[pl.TASK_ID], slots: pl.Scalar[pl.INDEX]):
+    visible = width // 128
+    panels = (visible + 255) // 256
+    work = slots * panels
+    flags = pl.create_tensor([work, 8], dtype=pl.INT32)
+    workers = pl.min(work, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="prefill_index_verify_pages", deps=[ready]):
+        for item in pl.range(pl.tile.get_block_idx(), work, workers):
+            page = item % panels * 256
+            raw = pl.load(table, [item // panels, page], [1, 256], valid_shape=[1, pl.min(256, visible - page)])
+            safe = pl.tile.fillpad(raw, pad_value=pl.PadValue.zero)
+            safe = pl.set_validshape(safe, 1, 256)
+            clipped = pl.minimum(pl.maximum(safe, 0), pl.cast(pages - 1, pl.INT32))
+            diff = pl.abs(pl.sub(pl.cast(safe, pl.FP32), pl.cast(clipped, pl.FP32)))
+            maxima = pl.col_max(pl.reshape(diff, [32, 8]))
+            maximum = pl.cast(0, pl.INT32)
+            for lane in pl.unroll(8):
+                maximum = pl.max(maximum, pl.cast(pl.tile.read(maxima, [0, lane]), pl.INT32))
+            record = pl.tile.full([1, 8], dtype=pl.INT32, value=0)
+            pl.tile.write(record, [0, 0], maximum)
+            pl.store(record, [item, 0], flags)
+    present = True
+    for item in pl.range(work):
+        if pl.read(flags, [item, 0]) != 0:
+            present = False
+    return present
+
+
+@pl.jit.inline(auto_scope=False)
+def _ragged_index_pages(table: pl.Tensor, requests: pl.Tensor, lengths: pl.Tensor, pages: pl.Scalar[pl.INDEX],
+                        slots: pl.Scalar[pl.INDEX], run: pl.Scalar[pl.INDEX], width: pl.Scalar[pl.INDEX],
+                        ready: pl.Scalar[pl.TASK_ID]):
+    """Build the live page table for equal-sized packed runs, in their original slot order."""
+    logical_pages = width // 128
+    columns = (logical_pages + 15) // 16 * 16
+    packed = pl.create_tensor([slots, columns], dtype=pl.INT32)
+    flags = pl.create_tensor([slots, 16], dtype=pl.INT32)
+    lens = pl.reshape(lengths, [1, pl.tensor.dim(lengths, 0)])
+    workers = pl.min(slots, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="prefill_index_live_pages", deps=[ready]) as prepared:
+        unused = pl.tile.full([1, 256], pl.INT32, 2147483647)
+        for group in pl.range(pl.tile.get_block_idx(), slots, workers):
+            owner = pl.read(requests, [group * run])
+            peak = pl.cast(0, pl.INT32)
+            for row in pl.range(0, run, 256):
+                raw_lengths = pl.load(lens, [0, group * run + row], [1, 256], valid_shape=[1, pl.min(256, run - row)])
+                live = pl.tile.fillpad(raw_lengths, pad_value=pl.PadValue.zero)
+                maxima = pl.col_max(pl.reshape(pl.cast(live, pl.FP32), [32, 8]))
+                for i in pl.unroll(8):
+                    peak = pl.max(peak, pl.cast(pl.tile.read(maxima, [0, i]), pl.INT32))
+            count = pl.min(logical_pages, (pl.cast(peak, pl.INDEX) + 127) // 128)
+            bad = pl.cast(0, pl.INT32)
+            for first in pl.range(0, columns, 256):
+                if first < count:
+                    raw_pages = pl.load(table, [owner, first], [1, 256], valid_shape=[1, pl.min(256, count - first)])
+                    safe = pl.set_validshape(pl.tile.fillpad(raw_pages, pad_value=pl.PadValue.zero), 1, 256)
+                    bounded = pl.minimum(pl.maximum(safe, 0), pl.cast(pages - 1, pl.INT32))
+                    errors = pl.minimum(pl.abs(pl.sub(pl.cast(safe, pl.FP32), pl.cast(bounded, pl.FP32))), 1.0)
+                    errors_by_lane = pl.col_max(pl.reshape(errors, [32, 8]))
+                    for i in pl.unroll(8):
+                        bad = pl.max(bad, pl.cast(pl.tile.read(errors_by_lane, [0, i]), pl.INT32))
+                    mapped = pl.set_validshape(pl.tile.fillpad(raw_pages, pad_value=pl.PadValue.max), 1, 256)
+                    # The scorer reads two pages per panel. Give an odd tail a safe second page.
+                    if count % 2 != 0 and count < first + 256:
+                        pl.tile.write(mapped, [0, count - first], pl.cast(0, pl.INT32))
+                    pl.store(pl.set_validshape(mapped, 1, pl.min(256, columns - first)), [owner, first], packed)
+                else:
+                    pl.store(pl.set_validshape(unused, 1, pl.min(256, columns - first)), [owner, first], packed)
+            record = pl.tile.full([1, 16], pl.INT32, 0)
+            pl.tile.write(record, [0, 0], bad)
+            pl.store(record, [group, 0], flags)
+    present = True
+    for group in pl.range(slots):
+        if pl.read(flags, [group, 0]) != 0:
+            present = False
+    return packed, present, prepared
+
+
+@pl.jit.inline(auto_scope=False)
+def _decode_request_band(cache: pl.Tensor, cache_scale: pl.Tensor, table: pl.Tensor, keys: pl.Tensor,
+                         first: pl.Scalar[pl.INDEX], width: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID],
+                         crop_pages: pl.constexpr = False):
+    cache_rows = pl.tensor.dim(cache, 0) * 128
+    packed = pl.reshape(cache, [cache_rows, IDX_PACKED])
+    scales = pl.reshape(cache_scale, [1, cache_rows * IDX_SCALES])
+    work = pl.tensor.dim(keys, 0) // 128
+    workers = pl.min(work, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="prefill_index_decode_request_band", deps=[ready]) as decoded:
+        pairs = _index_fp4_pairs()
+        for part in pl.range(pl.tile.get_block_idx(), work, workers):
+            row = part * 128
+            owner = row // width
+            logical = first + row % width
+            page = pl.min(logical // 128, pl.tensor.dim(table, 1) - 1)
+            physical = pl.read(table, [owner, page])
+            if not crop_pages or physical < pl.tensor.dim(cache, 0):
+                safe_page = pl.min(pl.max(physical, 0), pl.tensor.dim(cache, 0) - 1)
+                for half in pl.unroll(2):
+                    values = _decode_index_tile(packed, scales, safe_page * 128 + half * 64, pairs, tile_rows=64)
+                    pl.store(values, [row + half * 64, 0], keys)
+    return decoded
+
+
+@pl.jit.inline(auto_scope=False)
+def _mask_missing_score_pages(
+    scores: pl.Tensor, table: pl.Tensor, owners: pl.Tensor, cache_pages: pl.Scalar[pl.INDEX],
+    row_begin: pl.Scalar[pl.INDEX], rows_per_slot: pl.Scalar[pl.INDEX],
+    key_begin: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID], permuted_runs: pl.constexpr,
+):
+    """Mask a missing logical page for all its queries before ranking scores or candidate blocks."""
+    rows = pl.tensor.dim(scores, 0)
+    first_slot = row_begin // rows_per_slot
+    last_slot = (row_begin + rows - 1) // rows_per_slot
+    first_page = key_begin // 128
+    page_count = pl.min(pl.tensor.dim(scores, 1) // 128, pl.tensor.dim(table, 1) - first_page)
+    work = (last_slot - first_slot + 1) * page_count
+    workers = pl.min(work, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="prefill_index_mask_missing_pages", deps=[ready]) as masked:
+        floor = pl.tile.full([4, 128], dtype=pl.BF16, value=-1e30)
+        for item in pl.range(pl.tile.get_block_idx(), work, workers):
+            slot = first_slot + item // page_count
+            page = item % page_count
+            owner = slot
+            if permuted_runs:
+                owner = pl.cast(pl.read(owners, [slot * rows_per_slot]), pl.INDEX)
+            physical = pl.read(table, [owner, first_page + page])
+            if physical < 0 or physical >= cache_pages:
+                first_row = pl.max(0, slot * rows_per_slot - row_begin)
+                stop = pl.min(rows, (slot + 1) * rows_per_slot - row_begin)
+                for row in pl.range(first_row, stop, 4):
+                    pl.store(floor, [row, page * 128], scores)
+    return masked
+
+
+@pl.jit.inline(auto_scope=False)
+def _packed_long_bands(
+    x: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor, requests: pl.Tensor, lengths: pl.Tensor,
+    cache: pl.Tensor, cache_scale: pl.Tensor, table: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
+    wq: pl.Tensor, ws: pl.Tensor, wp: pl.Tensor, ids: pl.Tensor, counts: pl.Tensor, output: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32], width: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID], c2a: pl.constexpr,
+    slots: pl.Scalar[pl.INDEX], variable_band: pl.constexpr = False, mask_holes: pl.Scalar[pl.BOOL] = False,
+    permuted_runs: pl.constexpr = False, crop_pages: pl.constexpr = False,
+):
+    """Score one logical history band across all aligned request groups before decoding the next."""
+    rows = pl.cast(num_tokens, pl.INDEX)
+    pages = pl.tensor.dim(cache, 0)
+    query = pl.create_tensor([rows, INDEX_QUERY_WIDTH], dtype=pl.BF16)
+    weights = pl.create_tensor([rows, INDEX_H], dtype=pl.BF16)
+    q_ready, w_ready = prepare_prefill_index_query(
+        pl.slice(x, [rows, D], [0, 0]), pl.slice(payload, [rows, Q_LORA], [0, 0]),
+        pl.slice(scales, [rows, 1], [0, 0]), wq, ws, wp, pl.slice(cos, [rows, ROPE_DIM // 2], [0, 0]),
+        pl.slice(sin, [rows, ROPE_DIM // 2], [0, 0]), query, weights, num_tokens, ready,
+    )
+    coefficients = pl.create_tensor([rows * INDEX_H, 2 * INDEX_H], dtype=pl.BF16)
+    reducer = pl.create_tensor([16, 4 * INDEX_H], dtype=pl.BF16)
+    factors = _prepare_band_weights(weights, coefficients, reducer, num_tokens, w_ready, paired=True)
+    prepared = pl.system.task_dummy(deps=[q_ready, factors])
+    # Four 384-row score buffers let Cube advance while Vector ranks earlier
+    # chunks, using the same space as two 768-row buffers. A single small
+    # chunk only needs two buffers across successive K bands.
+    chunk = pl.min(rows, INDEX_PACKED_BAND_ROWS)
+    score_banks = pl.cast(INDEX_PACKED_SCORE_BANKS, pl.INDEX)
+    if rows < INDEX_PACKED_CHUNK_ROWS:
+        chunk = rows
+        score_banks = pl.cast(2, pl.INDEX)
+    # Decode the next logical band while Cube consumes the preceding band.
+    # Each half is released only after all of its readers have finished.
+    band_width = INDEX_BAND_TILE
+    if variable_band:
+        # Keep the two decoded-key banks within their existing 256 MiB budget.
+        band_width = pl.min(INDEX_BAND_TILE, INDEX_REQUEST_TILE * INDEX_BAND_TILE // slots // LEAF * LEAF)
+    keys = pl.create_tensor([2 * slots * band_width, INDEX_DIM], dtype=pl.BF16)
+    logits = pl.create_tensor([score_banks * chunk, band_width], dtype=pl.BF16)
+    state = pl.create_tensor([rows, TOPK_PAIR_WIDTH], dtype=pl.FP32)
+    block_cols = 1
+    pair_cols = 1
+    if not c2a:
+        block_cols = CANDIDATE_TOPK_BLOCKS
+        pair_cols = CANDIDATE_PAIR_WIDTH
+    maxima = pl.create_tensor([score_banks * chunk, block_cols], dtype=pl.FP32)
+    pool_state = pl.create_tensor([rows, pair_cols], dtype=pl.FP32)
+    banks = pl.array.create(INDEX_PACKED_SCORE_BANKS, pl.TASK_ID)
+    score_readers = pl.array.create(INDEX_PACKED_SCORE_BANKS, pl.TASK_ID)
+    for bank in pl.unroll(INDEX_PACKED_SCORE_BANKS):
+        banks[bank] = prepared
+        score_readers[bank] = ready
+    # Each query chunk updates disjoint Top-K and candidate rows across successive K bands.
+    chunk_count = (rows + chunk - 1) // chunk
+    last_rank = pl.array.create(INDEX_MAX_QUERY_CHUNKS, pl.TASK_ID)
+    for segment in pl.range(chunk_count):
+        last_rank[segment] = ready
+    key_done = pl.array.create(2, pl.TASK_ID)
+    key_done[0] = ready
+    key_done[1] = ready
+    capacity = pl.tensor.dim(ids, 1)
+    for first in pl.range(0, width, band_width):
+        stride = (pl.min(width - first, band_width) + 255) // 256 * 256
+        key_bank = first // band_width % 2
+        band_keys = pl.slice(keys, [slots * stride, INDEX_DIM], [key_bank * slots * band_width, 0])
+        free_keys = key_done[key_bank]
+        decoded = _decode_request_band(cache, cache_scale, table, band_keys, first, stride, free_keys, crop_pages)
+        for begin in pl.range(0, rows, chunk):
+            size = pl.min(chunk, rows - begin)
+            live = pl.cast(size, pl.INT32)
+            segment = begin // chunk
+            # Continue rotating at band boundaries even when the final chunk is short.
+            bank = (first // band_width * chunk_count + segment) % score_banks
+            prior_rank = last_rank[segment]
+            prior = banks[bank]
+            entry = pl.system.task_dummy(deps=[decoded, prior])
+            band = pl.slice(logits, [size, stride], [bank * chunk, 0])
+            owners = pl.slice(requests, [size], [begin])
+            visible = pl.slice(lengths, [size], [begin])
+            scored = _score_dense_band(
+                pl.slice(query, [size, INDEX_QUERY_WIDTH], [begin, 0]),
+                pl.slice(coefficients, [size * INDEX_H, 2 * INDEX_H], [begin * INDEX_H, 0]), reducer,
+                band_keys, owners, visible, band, live, stride, entry, first, skip_short=c2a, packed=True, paired=True, stagger=True,
+            )
+            score_readers[bank] = scored
+            if (variable_band or permuted_runs) and mask_holes:
+                scored = _mask_missing_score_pages(
+                    band, table, requests, pages, begin, rows // slots, first, scored, permuted_runs=permuted_runs,
+                )
+            banks[bank] = _update_stream_topk(
+                band, visible, pl.slice(state, [size, TOPK_PAIR_WIDTH], [begin, 0]),
+                pl.slice(maxima, [size, block_cols], [bank * chunk, 0]),
+                pl.slice(pool_state, [size, pair_cols], [begin, 0]), pl.slice(ids, [size, capacity], [begin, 0]),
+                owners, table, pl.slice(output, [size, INDEX_TOPK], [begin, 0]), live, first, width,
+                pages, first + band_width >= width, scored, prior_rank,
+                c2a=c2a, collect=not c2a, bf_scores=True, variable_band=variable_band, finish_visible=crop_pages,
+            )
+            ranked = banks[bank]
+            last_rank[segment] = ranked
+        # Ranking reads logits only. The next decode can recycle keys after their last scorer.
+        reader0 = score_readers[0]
+        reader1 = score_readers[1]
+        reader2 = score_readers[2]
+        reader3 = score_readers[3]
+        key_done[key_bank] = pl.system.task_dummy(deps=[reader0, reader1, reader2, reader3])
+    rank0 = banks[0]
+    rank1 = banks[1]
+    rank2 = banks[2]
+    rank3 = banks[3]
+    complete = pl.system.task_dummy(deps=[rank0, rank1, rank2, rank3])
+    selected = complete
+    if not c2a:
+        selected = _publish_pool_counts(lengths, counts, rows, num_tokens, width, capacity, complete)
+    return selected
+
+
+@pl.jit.inline(auto_scope=False)
+def _packed_dense_waves(
+    x: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor, requests: pl.Tensor, lengths: pl.Tensor,
+    cache: pl.Tensor, cache_scale: pl.Tensor, table: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
+    wq: pl.Tensor, ws: pl.Tensor, wp: pl.Tensor, ids: pl.Tensor, counts: pl.Tensor, output: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32], width: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID], c2a: pl.constexpr,
+    slots: pl.Scalar[pl.INDEX],
+):
+    """Use distinct banks so one query tile can rank while Cube scores the next."""
+    rows = pl.cast(num_tokens, pl.INDEX)
+    pool_ready = pl.array.create(1, pl.TASK_ID)
+    pool_ready[0] = ready
+    if not c2a:
+        pool_ready[0] = _publish_all_candidate_blocks(lengths, ids, counts, num_tokens, width, ready, 0)
+    stride = (width + 255) // 256 * 256
+    pages = pl.tensor.dim(cache, 0)
+    keys = pl.create_tensor([slots * stride, INDEX_DIM], dtype=pl.BF16)
+    decoded = _decode_index_pages(cache, cache_scale, table, keys, 0, ready, 1, 0, packed_pages=True, packed_slots=slots)
+    query = pl.create_tensor([rows, INDEX_QUERY_WIDTH], dtype=pl.BF16)
+    weights = pl.create_tensor([rows, INDEX_H], dtype=pl.BF16)
+    q_ready, w_ready = prepare_prefill_index_query(
+        pl.slice(x, [rows, D], [0, 0]), pl.slice(payload, [rows, Q_LORA], [0, 0]),
+        pl.slice(scales, [rows, 1], [0, 0]), wq, ws, wp,
+        pl.slice(cos, [rows, ROPE_DIM // 2], [0, 0]), pl.slice(sin, [rows, ROPE_DIM // 2], [0, 0]),
+        query, weights, num_tokens, ready,
+    )
+    coefficients = pl.create_tensor([rows * INDEX_H, 2 * INDEX_H], dtype=pl.BF16)
+    reducer = pl.create_tensor([16, 4 * INDEX_H], dtype=pl.BF16)
+    factors_ready = _prepare_band_weights(weights, coefficients, reducer, num_tokens, w_ready, paired=True)
+    prepared = pl.system.task_dummy(deps=[q_ready, factors_ready, decoded])
+    chunk = pl.min(rows, INDEX_PACKED_CHUNK_ROWS)
+    scores = pl.create_tensor([2 * chunk, stride], dtype=pl.BF16)
+    banks = pl.array.create(2, pl.TASK_ID)
+    banks[0] = prepared
+    banks[1] = prepared
+    for begin in pl.range(0, rows, chunk):
+        size = pl.min(chunk, rows - begin)
+        live = pl.cast(size, pl.INT32)
+        bank = begin // chunk % 2
+        prior = banks[bank]
+        owners = pl.slice(requests, [size], [begin])
+        visible = pl.slice(lengths, [size], [begin])
+        logits = pl.slice(scores, [size, stride], [bank * chunk, 0])
+        scored = _score_dense_band(
+            pl.slice(query, [size, INDEX_QUERY_WIDTH], [begin, 0]),
+            pl.slice(coefficients, [size * INDEX_H, 2 * INDEX_H], [begin * INDEX_H, 0]),
+            reducer, keys, owners, visible, logits, live, stride, prior, 0, skip_short=True, packed=True, paired=True, stagger=True,
+        )
+        banks[bank] = _select_paged_topk(
+            logits, visible, owners, table, ids, counts, pages, pl.slice(output, [size, INDEX_TOPK], [begin, 0]),
+            live, scored, pool=False, c2a=c2a, direct_short=True, bf_scores=True,
+        )
+    left = banks[0]
+    right = banks[1]
+    published = pool_ready[0]
+    done = pl.system.task_dummy(deps=[left, right, published])
+    return done
+
+
+@pl.jit.inline(auto_scope=False)
+def _packed_index_queries(
+    x: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor, requests: pl.Tensor, lengths: pl.Tensor,
+    cache: pl.Tensor, cache_scale: pl.Tensor, table: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
+    wq: pl.Tensor, ws: pl.Tensor, wp: pl.Tensor, ids: pl.Tensor, counts: pl.Tensor, output: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32], width: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID], c2a: pl.constexpr,
+    cube: pl.constexpr, score_type: pl.constexpr,
+):
+    """Share query projection and score launches across aligned short-history requests."""
+    count = pl.cast(num_tokens, pl.INDEX)
+    slots = pl.tensor.dim(table, 0)
+    pages = pl.tensor.dim(cache, 0)
+    done = pl.array.create(1, pl.TASK_ID)
+    done[0] = ready
+    if width <= INDEX_TOPK:
+        workers = pl.min(num_tokens, pl.system.available_aiv_count())
+        with pl.spmd(workers, name_hint="prefill_index_packed_short", deps=[ready]) as copied:
+            for token in pl.range(pl.tile.get_block_idx(), num_tokens, workers):
+                slot = pl.read(requests, [token])
+                length = pl.min(width, pl.max(0, pl.read(lengths, [token])))
+                _store_short_index_row(table, output, token, slot, length, pages)
+        done[0] = copied
+    else:
+        # Each request starts on a two-page boundary for the shared 256-key tile.
+        stride = (width + 255) // 256 * 256
+        keys = pl.create_tensor([slots * stride, INDEX_DIM], dtype=pl.BF16)
+        decoded = _decode_index_pages(cache, cache_scale, table, keys, 0, ready, 1, 0, packed_pages=True, packed_slots=slots)
+        score_width = width
+        score_bytes = 4
+        if cube:
+            score_width = stride
+            score_bytes = 2
+        chunk = pl.min(count, INDEX_MAX_LOGITS_BYTES // (score_width * score_bytes) // INDEX_SCORE_SHARED_QUERIES * INDEX_SCORE_SHARED_QUERIES)
+        scores = pl.create_tensor([chunk, score_width], dtype=score_type)
+        query = pl.create_tensor([chunk, INDEX_QUERY_WIDTH], dtype=pl.BF16)
+        weights = pl.create_tensor([chunk, INDEX_H], dtype=pl.BF16)
+        for begin in pl.range(0, count, chunk):
+            rows = pl.min(chunk, count - begin)
+            live = pl.cast(rows, pl.INT32)
+            current = done[0]
+            q = pl.slice(query, [rows, INDEX_QUERY_WIDTH], [0, 0])
+            w = pl.slice(weights, [rows, INDEX_H], [0, 0])
+            q_ready, w_ready = prepare_prefill_index_query(
+                pl.slice(x, [rows, D], [begin, 0]), pl.slice(payload, [rows, Q_LORA], [begin, 0]),
+                pl.slice(scales, [rows, 1], [begin, 0]), wq, ws, wp,
+                pl.slice(cos, [rows, ROPE_DIM // 2], [begin, 0]), pl.slice(sin, [rows, ROPE_DIM // 2], [begin, 0]),
+                q, w, live, current,
+            )
+            prepared = pl.system.task_dummy(deps=[q_ready, w_ready, decoded])
+            owners = pl.slice(requests, [rows], [begin])
+            visible = pl.slice(lengths, [rows], [begin])
+            logits = pl.slice(scores, [rows, score_width], [0, 0])
+            if cube:
+                coefficients = pl.create_tensor([rows * INDEX_H, 2 * INDEX_H], dtype=pl.BF16)
+                reducer = pl.create_tensor([16, 4 * INDEX_H], dtype=pl.BF16)
+                factors_ready = _prepare_band_weights(w, coefficients, reducer, live, prepared, paired=True)
+                scored = _score_dense_band(q, coefficients, reducer, keys, owners, visible, logits, live, stride,
+                                           factors_ready, 0, skip_short=True, packed=True, paired=True, stagger=False)
+            else:
+                scored = _prefill_index_scores(
+                    q, w, keys, table, owners, visible, logits, logits, live, prepared, tile_n=256,
+                    query_tile=INDEX_SCORE_SHARED_QUERIES, skip_short=True, head_rows=INDEX_SCORE_QUERY_TILE * INDEX_H,
+                    materialize_padding=False, ordered_keys=True, physical_pages=pages, key_begin=0, compact=False,
+                    collect_blocks=False, packed_pages=True,
+                )
+            selected = _select_paged_topk(
+                logits, visible, owners, table, ids, counts, pages, pl.slice(output, [rows, INDEX_TOPK], [begin, 0]),
+                live, scored, pool=False, c2a=c2a, direct_short=True, bf_scores=cube,
+            )
+            done[0] = selected
+    if not c2a:
+        published = _publish_all_candidate_blocks(lengths, ids, counts, num_tokens, width, ready, 0)
+        selected_rows = done[0]
+        done[0] = pl.system.task_dummy(deps=[selected_rows, published])
+    return done[0]
+
+
+@pl.jit.inline(auto_scope=False)
+def _summarize_request_tiles(
+    requests: pl.Tensor, lengths: pl.Tensor, tiles: pl.Scalar[pl.INDEX],
+    tiles_per_slot: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID],
+):
+    """Verify rectangular request runs and read their peak lengths in parallel."""
+    # Only full, active request tiles reach this path. Keep that extent dynamic
+    # when compiling small-capacity graphs where the branch is unreachable.
+    rows = tiles * 256
+    row_ids = pl.reshape(pl.slice(requests, [rows], [0]), [1, rows])
+    row_lengths = pl.reshape(pl.slice(lengths, [rows], [0]), [1, rows])
+    summary = pl.create_tensor([tiles, 16], dtype=pl.INT32)
+    workers = pl.min(tiles, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="prefill_index_request_tiles", deps=[ready]):
+        zeros = pl.tile.full([1, 256], pl.FP32, 0.0)
+        for tile in pl.range(pl.tile.get_block_idx(), tiles, workers):
+            owners = pl.cast(pl.load(row_ids, [0, tile * 256], [1, 256]), pl.FP32)
+            expected = pl.cast(pl.cast(tile // tiles_per_slot, pl.INT32), pl.FP32)
+            equal = pl.tile.cmps(owners, expected, cmp_type=0)
+            bad = pl.tile.select(equal, zeros, 1.0)
+            mismatches = pl.col_max(pl.reshape(bad, [32, 8]))
+            raw = pl.cast(pl.load(row_lengths, [0, tile * 256], [1, 256]), pl.FP32)
+            peaks = pl.col_max(pl.reshape(raw, [32, 8]))
+            mismatch = pl.cast(0, pl.INT32)
+            peak = pl.cast(0, pl.INT32)
+            for lane in pl.unroll(8):
+                mismatch = pl.max(mismatch, pl.cast(pl.tile.read(mismatches, [0, lane]), pl.INT32))
+                peak = pl.max(peak, pl.cast(pl.tile.read(peaks, [0, lane]), pl.INT32))
+            record = pl.tile.full([1, 16], dtype=pl.INT32, value=0)
+            pl.tile.write(record, [0, 0], mismatch)
+            pl.tile.write(record, [0, 1], peak)
+            pl.store(record, [tile, 0], summary)
+    return summary
+
+
+@pl.jit.inline(auto_scope=False)
+def _index_request_groups(
     x: pl.Tensor,
     latent_payload: pl.Tensor,
     latent_scales: pl.Tensor,
@@ -1296,148 +3032,397 @@ def prefill_indexer(
     ready: pl.Scalar[pl.TASK_ID],
     pool: pl.constexpr,
     c2a: pl.constexpr,
+    mask_window: pl.constexpr = False,
 ):
-    """Prepare queries, score bounded chunks, and select sparse cache rows."""
-    width = pl.tensor.dim(table, 1) * 128
-    if pool:
-        width = pl.tensor.dim(pool_ids, 1) * 8
-    width = (width + 127) // 128 * 128
-    completion = pl.array.create(1, pl.TASK_ID)
-    completion[0] = ready
-    direct_pool = pl.array.create(1, pl.TASK_ID)
-    direct_pool[0] = ready
-    candidate_capacity = pl.min(pl.tensor.dim(pool_ids, 1), CANDIDATE_TOPK_BLOCKS)
-    all_blocks_fit = width <= candidate_capacity * CANDIDATE_BLOCK_SIZE
+    """Group packed queries by request and its maximum visible compressed history."""
+    done = pl.array.create(1, pl.TASK_ID)
+    done[0] = ready
     if not pool and not c2a:
-        if num_tokens > 0 and all_blocks_fit:
-            direct_pool[0] = _publish_all_candidate_blocks(lengths, pool_ids, pool_counts, num_tokens, width, ready)
-        elif num_tokens < pl.tensor.dim(x, 0):
-            cleared = clear_inactive_index_pool(pool_ids, pool_counts, num_tokens, ready)
-            completion[0] = cleared
-    if num_tokens > 0:
-        linear_available = pl.cast(0, pl.INT32)
-        if not pool:
-            linear_available = pl.cast(pl.tensor.dim(table, 0) == 1, pl.INT32)
-        decoded_keys, decoded_tid = _decode_index_pages(cache, cache_scale, table, completion[0], linear_available)
-        completion[0] = decoded_tid
-        active = pl.cast(num_tokens, pl.INDEX)
-        chunk = pl.min(active, pl.max(1, INDEX_MAX_LOGITS_BYTES // (width * 4)))
-        if pool:
-            chunk = pl.min(chunk, INDEX_POOL_QUERY_TILE)
-        elif linear_available != 0 and chunk < active and chunk >= INDEX_SCORE_QUERY_TILE:
-            # Align full score chunks to the paired-query tile.
-            chunk = chunk // INDEX_SCORE_QUERY_TILE * INDEX_SCORE_QUERY_TILE
-        scores = pl.create_tensor([chunk, width], dtype=pl.FP32)
-        for begin in pl.range(0, active, chunk):
-            with pl.scope():
-                rows = pl.min(chunk, active - begin)
-                count = pl.cast(rows, pl.INT32)
-                chunk_x = pl.slice(x, [rows, D], [begin, 0])
-                chunk_requests = pl.slice(request_ids, [rows], [begin])
-                chunk_lengths = pl.slice(lengths, [rows], [begin])
-                chunk_cos = pl.slice(cos, [rows, ROPE_DIM // 2], [begin, 0])
-                chunk_sin = pl.slice(sin, [rows, ROPE_DIM // 2], [begin, 0])
-                capacity = pl.tensor.dim(pool_ids, 1)
-                chunk_pool = pl.slice(pool_ids, [rows, capacity], [begin, 0])
-                chunk_counts = pl.slice(pool_counts, [rows], [begin])
-                chunk_output = pl.slice(output, [rows, INDEX_TOPK], [begin, 0])
-                chunk_scores = pl.slice(scores, [rows, width], [0, 0])
-                query = pl.create_tensor([rows, INDEX_QUERY_WIDTH], dtype=pl.BF16)
-                weights = pl.create_tensor([rows, INDEX_H], dtype=pl.BF16)
-                maximum_visible = pl.cast(0, pl.INDEX)
-                if not pool:
-                    for token in pl.range(rows):
-                        if c2a:
-                            maximum_visible = pl.max(maximum_visible, pl.read(chunk_lengths, [token]))
-                chunk_ready = completion[0]
-                scoring = pl.array.create(1, pl.TASK_ID)
-                scoring[0] = chunk_ready
-                if not c2a or maximum_visible > INDEX_TOPK:
-                    chunk_payload = pl.slice(latent_payload, [rows, Q_LORA], [begin, 0])
-                    chunk_scales = pl.slice(latent_scales, [rows, 1], [begin, 0])
-                    query_tid, weights_tid = prepare_prefill_index_query(
-                        chunk_x, chunk_payload, chunk_scales, query_weight, query_weight_scale, weight_projection,
-                        chunk_cos, chunk_sin, query, weights, count, ready,
+        if num_tokens < pl.tensor.dim(x, 0):
+            done[0] = clear_inactive_index_pool(pool_ids, pool_counts, num_tokens, ready)
+    slots = pl.tensor.dim(table, 0)
+    for base in pl.range(0, slots, INDEX_REQUEST_TILE):
+        group_slots = pl.min(INDEX_REQUEST_TILE, slots - base)
+        # Collect invalid requests with the final real slots in the same token scan.
+        if slots > 1 and slots - base <= INDEX_REQUEST_TILE:
+            group_slots = group_slots + 1
+        sizes = pl.array.create(INDEX_REQUEST_TILE + 1, pl.INT32)
+        starts = pl.array.create(INDEX_REQUEST_TILE + 1, pl.INT32)
+        ends = pl.array.create(INDEX_REQUEST_TILE + 1, pl.INT32)
+        maxima = pl.array.create(INDEX_REQUEST_TILE + 1, pl.INT32)
+        for lane in pl.range(group_slots):
+            sizes[lane] = 0
+            starts[lane] = num_tokens
+            ends[lane] = 0
+            maxima[lane] = 0
+        buckets = pl.cast(1, pl.INDEX)
+        if slots == 1:
+            sizes[0] = num_tokens
+            starts[0] = 0
+            ends[0] = num_tokens
+        else:
+            buckets = pl.cast(3, pl.INDEX)
+            scan_rows = pl.cast(num_tokens, pl.INDEX)
+            if slots <= INDEX_REQUEST_TILE and num_tokens >= slots * 256 and num_tokens % (slots * 256) == 0:
+                tiles = pl.cast(num_tokens // 256, pl.INDEX)
+                per_slot = tiles // slots
+                summary = _summarize_request_tiles(request_ids, lengths, tiles, per_slot, ready)
+                rectangular = True
+                for tile in pl.range(tiles):
+                    if pl.read(summary, [tile, 0]) != 0 or pl.read(summary, [tile, 1]) > TOPK_CACHED_PAGES * 128:
+                        rectangular = False
+                if rectangular:
+                    span = pl.cast(per_slot * 256, pl.INT32)
+                    for slot in pl.range(slots):
+                        sizes[slot] = span
+                        starts[slot] = pl.cast(slot * span, pl.INT32)
+                        ends[slot] = pl.cast((slot + 1) * span, pl.INT32)
+                        for tile in pl.range(slot * per_slot, (slot + 1) * per_slot):
+                            maxima[slot] = pl.cast(pl.max(maxima[slot], pl.read(summary, [tile, 1])), pl.INT32)
+                    scan_rows = pl.cast(0, pl.INDEX)
+            for token in pl.range(scan_rows):
+                request_id = pl.read(request_ids, [token])
+                if request_id < 0 or request_id >= slots:
+                    request_id = pl.cast(slots, pl.INT32)
+                lane = request_id - base
+                if lane >= 0 and lane < group_slots:
+                    sizes[lane] = sizes[lane] + 1
+                    starts[lane] = pl.cast(pl.min(starts[lane], token), pl.INT32)
+                    ends[lane] = pl.cast(token + 1, pl.INT32)
+                    maxima[lane] = pl.cast(pl.max(maxima[lane], pl.read(lengths, [token])), pl.INT32)
+            if not pool and slots <= INDEX_REQUEST_TILE and num_tokens >= 128:
+                peak = pl.cast(0, pl.INDEX)
+                lowest_peak = pl.tensor.dim(table, 1) * 128
+                aligned = sizes[slots] == 0
+                resident_slots = pl.cast(1, pl.INDEX)
+                for lane in pl.range(slots):
+                    if sizes[lane] > 0:
+                        resident_slots = lane + 1
+                        peak = pl.max(peak, maxima[lane])
+                        lowest_peak = pl.min(lowest_peak, maxima[lane])
+                        if starts[lane] % INDEX_SCORE_SHARED_QUERIES != 0 or sizes[lane] % INDEX_SCORE_SHARED_QUERIES != 0 or ends[lane] - starts[lane] != sizes[lane]:
+                            aligned = False
+                width = pl.max(128, pl.min(pl.tensor.dim(table, 1) * 128, (peak + 127) // 128 * 128))
+                # The prefix keeps request IDs intact and excludes empty tail slots from page checks and resident keys.
+                # The aligned resident graph decodes at most 32 requests x 16K keys (128 MiB).
+                # Reuse all projected queries when that window still fits in one exact score band.
+                fits = width <= TOPK_ORDER_WIDTH and (slots * width <= 262144 or num_tokens <= INDEX_RESIDENT_QUERY_ROWS)
+                if not c2a:
+                    fits = fits and width <= pl.tensor.dim(pool_ids, 1) * CANDIDATE_BLOCK_SIZE
+                long_batch = (aligned and width > INDEX_STREAM_KEYS and width <= TOPK_CACHED_PAGES * 128
+                              and lowest_peak * 2 >= peak and num_tokens <= INDEX_RESIDENT_QUERY_ROWS)
+                masks_needed = False
+                if long_batch:
+                    long_batch = _packed_pages_present(table, pl.tensor.dim(cache, 0), width, ready, resident_slots)
+                    if mask_window and c2a and not long_batch:
+                        # Packed query runs can occur in any slot order. Equal run sizes
+                        # give each score row its owner even when a chunk splits a run.
+                        masks_needed = True
+                        for lane in pl.range(resident_slots):
+                            if sizes[lane] * resident_slots != num_tokens:
+                                masks_needed = False
+                        long_batch = masks_needed
+                if long_batch:
+                    packed_entry = done[0]
+                    done[0] = _packed_long_bands(
+                        x, latent_payload, latent_scales, request_ids, lengths, cache, cache_scale, table, cos, sin,
+                        query_weight, query_weight_scale, weight_projection, pool_ids, pool_counts, output,
+                        num_tokens, width, packed_entry, c2a=c2a, slots=resident_slots, variable_band=False,
+                        mask_holes=masks_needed, permuted_runs=mask_window and c2a, crop_pages=False,
                     )
-                    prepared = pl.system.task_dummy(deps=[query_tid, weights_tid, chunk_ready])
-                    if pool:
-                        compact_pages = capacity // 16
-                        compact = pl.create_tensor([rows * compact_pages * 128, INDEX_DIM], dtype=pl.BF16)
-                        compact_table = pl.create_tensor([rows, compact_pages], dtype=pl.INT32)
-                        compact_requests = pl.create_tensor([rows], dtype=pl.INT32)
-                        compact_lengths = pl.create_tensor([rows], dtype=pl.INT32)
-                        compact_ready = _compact_pool_cache(
-                            decoded_keys, table, chunk_requests, chunk_lengths, chunk_pool, chunk_counts,
-                            compact, compact_table, compact_requests, compact_lengths, count, prepared,
+                    buckets = pl.cast(0, pl.INDEX)
+                elif (aligned and width > INDEX_STREAM_KEYS and width <= TOPK_CACHED_PAGES * 128
+                      and lowest_peak * 2 < peak and num_tokens <= INDEX_RESIDENT_QUERY_ROWS):
+                    equal_runs = True
+                    for lane in pl.range(resident_slots):
+                        if sizes[lane] * resident_slots != num_tokens:
+                            equal_runs = False
+                    if equal_runs:
+                        entry = done[0]
+                        live_table, present, planned = _ragged_index_pages(
+                            table, request_ids, lengths, pl.tensor.dim(cache, 0), resident_slots,
+                            pl.cast(num_tokens // resident_slots, pl.INDEX), width, entry,
                         )
-                        general_tid = _prefill_index_scores(
-                            query, weights, compact, compact_table,
-                            compact_requests, compact_lengths, chunk_scores,
-                            count, compact_ready,
-                            tile_n=128, query_tile=1, skip_short=False, head_rows=INDEX_H,
-                            materialize_padding=False,
-                            ordered_keys=False, physical_pages=0,
-                        )
-                        scoring[0] = general_tid
-                    else:
-                        if linear_available != 0:
-                            if rows % INDEX_SCORE_QUERY_TILE == 0:
-                                paired = _prefill_index_scores(
-                                    query, weights, decoded_keys, table, chunk_requests, chunk_lengths,
-                                    chunk_scores, count, prepared,
-                                    tile_n=256, query_tile=INDEX_SCORE_QUERY_TILE, skip_short=c2a,
-                                    head_rows=INDEX_SCORE_QUERY_TILE * INDEX_H, materialize_padding=False,
-                                    ordered_keys=True, physical_pages=pl.tensor.dim(cache, 0),
-                                )
-                                scoring[0] = paired
-                            else:
-                                single = _prefill_index_scores(
-                                    query, weights, decoded_keys, table, chunk_requests, chunk_lengths,
-                                    chunk_scores, count, prepared,
-                                    tile_n=128, query_tile=1, skip_short=c2a, head_rows=INDEX_H,
-                                    materialize_padding=False,
-                                    ordered_keys=True, physical_pages=pl.tensor.dim(cache, 0),
-                                )
-                                scoring[0] = single
-                        else:
-                            general_tid = _prefill_index_scores(
-                                query, weights, decoded_keys, table, chunk_requests, chunk_lengths,
-                                chunk_scores, count, prepared,
-                                tile_n=128, query_tile=1, skip_short=c2a, head_rows=INDEX_H,
-                                materialize_padding=False,
-                                ordered_keys=False, physical_pages=0,
+                        if present:
+                            done[0] = _packed_long_bands(
+                                x, latent_payload, latent_scales, request_ids, lengths, cache, cache_scale, live_table,
+                                cos, sin, query_weight, query_weight_scale, weight_projection, pool_ids, pool_counts,
+                                output, num_tokens, width, planned, c2a=c2a, slots=resident_slots,
+                                variable_band=False, mask_holes=False, permuted_runs=False, crop_pages=True,
                             )
-                            scoring[0] = general_tid
-                score_ready = scoring[0]
-                selection = pl.array.create(1, pl.TASK_ID)
-                selection[0] = score_ready
-                if width <= TOPK_ORDER_WIDTH and pl.tensor.dim(table, 1) <= TOPK_ORDER_WIDTH // 128:
-                    selected = _select_paged_topk(
-                        chunk_scores, chunk_lengths, chunk_requests, table, chunk_pool, chunk_counts,
-                        pl.tensor.dim(cache, 0), chunk_output, count, score_ready, pool=pool, c2a=c2a,
-                    )
-                    selection[0] = selected
-                elif c2a:
-                    selected = _select_c2a_topk(chunk_scores, chunk_lengths, chunk_requests,
-                                              table, pl.tensor.dim(cache, 0), chunk_output, count, score_ready)
-                    selection[0] = selected
-                else:
-                    selected = _select_c1a_topk(
-                        chunk_scores, chunk_lengths, chunk_requests, table,
-                        chunk_pool, chunk_counts, chunk_output, count, score_ready, pool=pool,
-                    )
-                    selection[0] = selected
-                topk_ready = selection[0]
-                completion[0] = topk_ready
-                if not pool and not c2a:
-                    if not all_blocks_fit:
-                        sorted_pool = select_candidate_block_pool(chunk_scores, chunk_lengths, chunk_pool,
-                                                                  chunk_counts, count, score_ready)
-                        completion[0] = pl.system.task_dummy(deps=[topk_ready, sorted_pool])
-        if not pool and not c2a:
-            if all_blocks_fit:
-                completion[0] = pl.system.task_dummy(deps=[completion[0], direct_pool[0]])
-    return completion[0]
+                            buckets = pl.cast(0, pl.INDEX)
+                elif aligned and fits and (width <= INDEX_TOPK or lowest_peak * 2 >= peak):
+                    packed_entry = done[0]
+                    clean = width > INDEX_TOPK
+                    if clean:
+                        clean = _packed_pages_present(table, pl.tensor.dim(cache, 0), width, ready, resident_slots)
+                    if clean and num_tokens <= INDEX_RESIDENT_QUERY_ROWS:
+                        done[0] = _packed_dense_waves(
+                            x, latent_payload, latent_scales, request_ids, lengths, cache, cache_scale, table, cos, sin,
+                            query_weight, query_weight_scale, weight_projection, pool_ids, pool_counts, output,
+                            num_tokens, width, packed_entry, c2a=c2a, slots=resident_slots,
+                        )
+                    elif clean:
+                        done[0] = _packed_index_queries(
+                            x, latent_payload, latent_scales, request_ids, lengths, cache, cache_scale, table, cos, sin,
+                            query_weight, query_weight_scale, weight_projection, pool_ids, pool_counts, output,
+                            num_tokens, width, packed_entry, c2a=c2a, cube=True, score_type=pl.BF16,
+                        )
+                    else:
+                        done[0] = _packed_index_queries(
+                            x, latent_payload, latent_scales, request_ids, lengths, cache, cache_scale, table, cos, sin,
+                            query_weight, query_weight_scale, weight_projection, pool_ids, pool_counts, output,
+                            num_tokens, width, packed_entry, c2a=c2a, cube=False, score_type=pl.FP32,
+                        )
+                    buckets = pl.cast(0, pl.INDEX)
+        for bucket in pl.range(buckets):
+            for lane in pl.range(group_slots):
+                visible = maxima[lane]
+                kind = pl.cast(visible > TOPK_ORDER_WIDTH, pl.INT32) + pl.cast(visible > INDEX_STREAM_KEYS, pl.INT32)
+                if sizes[lane] > 0 and kind == bucket:
+                    with pl.scope():
+                        rows = pl.cast(sizes[lane], pl.INDEX)
+                        first = pl.cast(starts[lane], pl.INDEX)
+                        end = pl.cast(ends[lane], pl.INDEX)
+                        request = base + lane
+                        entry = done[0]
+                        safe_request = pl.min(request, slots - 1)
+                        count = pl.cast(rows, pl.INT32)
+                        if end - first == rows:
+                            done[0] = _index_request_run(
+                                x, latent_payload, latent_scales, request_ids, lengths, cache, cache_scale, table,
+                                cos, sin, query_weight, query_weight_scale, weight_projection,
+                                pool_ids, pool_counts, output, count, entry, first, safe_request, visible,
+                                pool=pool, c2a=c2a,
+                            )
+                        else:
+                            done[0] = _index_fragmented_request(
+                                x, latent_payload, latent_scales, request_ids, lengths, cache, cache_scale, table,
+                                cos, sin, query_weight, query_weight_scale, weight_projection, pool_ids, pool_counts,
+                                output, rows, first, end, request, slots, visible, entry, pool=pool, c2a=c2a,
+                            )
+    return done[0]
+
+
+@pl.jit.inline(auto_scope=False)
+def _active_index_extent(requests: pl.Tensor, lengths: pl.Tensor, rows: pl.Scalar[pl.INT32],
+                         slots: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID]):
+    """Reduce active rows only. Each tile owns one complete metadata cache line."""
+    panels = (rows + 255) // 256
+    ids = pl.reshape(requests, [1, pl.tensor.dim(requests, 0)])
+    lens = pl.reshape(lengths, [1, pl.tensor.dim(lengths, 0)])
+    records = pl.create_tensor([panels, 16], dtype=pl.INT32)
+    workers = pl.min(pl.system.available_aiv_count(), panels)
+    with pl.spmd(workers, name_hint="prefill_index_active_extent", deps=[ready]):
+        for panel in pl.range(pl.tile.get_block_idx(), panels, workers):
+            first = panel * 256
+            live = pl.min(256, rows - first)
+            owners = pl.load(ids, [0, first], [1, 256], valid_shape=[1, live])
+            owners = pl.cast(pl.minimum(pl.maximum(owners, -1), pl.cast(slots, pl.INT32)), pl.FP32)
+            low_pad = pl.minimum(pl.tile.fillpad(owners, pad_value=pl.PadValue.max), pl.cast(pl.cast(slots, pl.INT32), pl.FP32))
+            high_pad = pl.maximum(pl.tile.fillpad(owners, pad_value=pl.PadValue.min), -1.0)
+            low_lanes = pl.col_min(pl.reshape(low_pad, [32, 8]))
+            high_lanes = pl.col_max(pl.reshape(high_pad, [32, 8]))
+            raw = pl.load(lens, [0, first], [1, 256], valid_shape=[1, live])
+            peaks = pl.col_max(pl.reshape(pl.cast(pl.tile.fillpad(raw, pad_value=pl.PadValue.zero), pl.FP32), [32, 8]))
+            low = pl.cast(slots, pl.INT32)
+            high = pl.cast(-1, pl.INT32)
+            peak = pl.cast(0, pl.INT32)
+            for lane in pl.unroll(8):
+                low = pl.min(low, pl.cast(pl.tile.read(low_lanes, [0, lane]), pl.INT32))
+                high = pl.max(high, pl.cast(pl.tile.read(high_lanes, [0, lane]), pl.INT32))
+                peak = pl.max(peak, pl.cast(pl.tile.read(peaks, [0, lane]), pl.INT32))
+            record = pl.tile.full([1, 16], dtype=pl.INT32, value=0)
+            pl.tile.write(record, [0, 0], low)
+            pl.tile.write(record, [0, 1], high)
+            pl.tile.write(record, [0, 2], peak)
+            pl.store(record, [panel, 0], records)
+    low = pl.cast(slots, pl.INT32)
+    high = pl.cast(-1, pl.INT32)
+    peak = pl.cast(0, pl.INT32)
+    for panel in pl.range(panels):
+        low = pl.min(low, pl.read(records, [panel, 0]))
+        high = pl.max(high, pl.read(records, [panel, 1]))
+        peak = pl.max(peak, pl.read(records, [panel, 2]))
+    return low, high, peak
+
+
+@pl.jit.inline(auto_scope=False)
+def _copy_active_index_table(requests: pl.Tensor, table: pl.Tensor, owners: pl.Tensor, pages: pl.Tensor,
+                             first_slot: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID]):
+    rows = pl.tensor.dim(owners, 0)
+    slots = pl.tensor.dim(pages, 0)
+    width = pl.tensor.dim(pages, 1)
+    panels = (width + 255) // 256
+    ids_in = pl.reshape(requests, [1, pl.tensor.dim(requests, 0)])
+    ids_out = pl.reshape(owners, [1, rows])
+    workers = pl.min(pl.system.available_aiv_count(), pl.max((rows + 255) // 256, slots * panels))
+    with pl.spmd(workers, name_hint="prefill_index_active_table", deps=[ready]) as mapped:
+        worker = pl.tile.get_block_idx()
+        for part in pl.range(worker, (rows + 255) // 256, workers):
+            begin = part * 256
+            ids = pl.load(ids_in, [0, begin], [1, 256], valid_shape=[1, pl.min(256, rows - begin)])
+            pl.store(pl.sub(ids, pl.cast(first_slot, pl.INT32)), [0, begin], ids_out)
+        for part in pl.range(worker, slots * panels, workers):
+            slot = part // panels
+            page = part % panels * 256
+            physical = pl.load(table, [first_slot + slot, page], [1, 256], valid_shape=[1, pl.min(256, width - page)])
+            pl.store(physical, [slot, page], pages)
+    return mapped
+
+
+@pl.jit.inline(auto_scope=False)
+def _regular_index_batch(requests: pl.Tensor, lengths: pl.Tensor, slots: pl.Scalar[pl.INDEX],
+                         first: pl.Scalar[pl.INT32], run: pl.Scalar[pl.INDEX],
+                         peak: pl.Scalar[pl.INT32], ready: pl.Scalar[pl.TASK_ID]):
+    """Prove each query quartet shares its key cache and the histories are comparable."""
+    panels = (run + 255) // 256
+    work = slots * panels
+    ids = pl.reshape(requests, [1, pl.tensor.dim(requests, 0)])
+    lens = pl.reshape(lengths, [1, pl.tensor.dim(lengths, 0)])
+    flags = pl.create_tensor([work, 16], dtype=pl.INT32)
+    workers = pl.min(work, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="prefill_index_regular_runs", deps=[ready]):
+        for part in pl.range(pl.tile.get_block_idx(), work, workers):
+            slot = part // panels
+            offset = part % panels * 256
+            begin = slot * run + offset
+            live = pl.min(256, run - offset)
+            expected = pl.cast(first + slot, pl.INT32)
+            owners = pl.load(ids, [0, begin], [1, 256], valid_shape=[1, live])
+            visible = pl.load(lens, [0, begin], [1, 256], valid_shape=[1, live])
+            owner_error = pl.abs(pl.cast(pl.sub(owners, expected), pl.FP32))
+            delta = pl.cast(pl.sub(visible, pl.cast(peak // 2, pl.INT32)), pl.FP32)
+            shortfall = pl.maximum(pl.mul(delta, -1.0), 0.0)
+            errors = pl.tile.fillpad(pl.maximum(owner_error, shortfall), pad_value=pl.PadValue.zero)
+            lanes = pl.col_max(pl.reshape(errors, [32, 8]))
+            invalid = pl.cast(0, pl.INT32)
+            for lane in pl.unroll(8):
+                invalid = pl.max(invalid, pl.cast(pl.tile.read(lanes, [0, lane]), pl.INT32))
+            record = pl.tile.full([1, 16], dtype=pl.INT32, value=0)
+            pl.tile.write(record, [0, 0], invalid)
+            pl.store(record, [part, 0], flags)
+    regular = True
+    for part in pl.range(work):
+        if pl.read(flags, [part, 0]) != 0:
+            regular = False
+    return regular
+
+
+@pl.jit.inline(auto_scope=False)
+def prefill_indexer(
+    x: pl.Tensor, latent_payload: pl.Tensor, latent_scales: pl.Tensor, request_ids: pl.Tensor,
+    lengths: pl.Tensor, cache: pl.Tensor, cache_scale: pl.Tensor, table: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
+    query_weight: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.INT8], query_weight_scale: pl.Tensor,
+    weight_projection: pl.Tensor[[D, INDEX_H], pl.BF16, pl.ND], pool_ids: pl.Tensor, pool_counts: pl.Tensor,
+    output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32], ready: pl.Scalar[pl.TASK_ID], pool: pl.constexpr, c2a: pl.constexpr,
+):
+    """Dispatch a wide page table using the visible history and slot extent of the active queries."""
+    slots = pl.tensor.dim(table, 0)
+    done = pl.array.create(1, pl.TASK_ID)
+    done[0] = ready
+    handled = False
+    probe = not pool and slots > INDEX_REQUEST_TILE and num_tokens >= 128
+    if probe and num_tokens < 512:
+        # Two distant live owners already rule out a single resident window. A long
+        # endpoint also rules out direct Top-K; avoid launching the metadata scan.
+        first_id = pl.read(request_ids, [0])
+        last_id = pl.read(request_ids, [num_tokens - 1])
+        if pl.max(first_id, last_id) - pl.min(first_id, last_id) >= INDEX_REQUEST_TILE:
+            if pl.max(pl.read(lengths, [0]), pl.read(lengths, [num_tokens - 1])) > INDEX_TOPK:
+                probe = False
+    if probe:
+        low, high, peak = _active_index_extent(request_ids, lengths, num_tokens, slots, ready)
+        width = pl.tensor.dim(table, 1) * 128
+        direct = pl.min(width, INDEX_TOPK)
+        if not c2a:
+            direct = pl.min(direct, pl.tensor.dim(pool_ids, 1) * CANDIDATE_BLOCK_SIZE)
+        if peak <= direct and low >= 0 and high < slots:
+            workers = pl.min(num_tokens, pl.system.available_aiv_count())
+            with pl.spmd(workers, name_hint="prefill_index_direct_batch", deps=[ready]) as selected:
+                for row in pl.range(pl.tile.get_block_idx(), num_tokens, workers):
+                    length = pl.min(direct, pl.max(0, pl.read(lengths, [row])))
+                    _store_short_index_row(table, output, row, pl.read(request_ids, [row]), length, pl.tensor.dim(cache, 0))
+            done[0] = selected
+            if not c2a:
+                published = _publish_all_candidate_blocks(lengths, pool_ids, pool_counts, num_tokens, direct, ready, 0)
+                done[0] = pl.system.task_dummy(deps=[selected, published])
+                if num_tokens < pl.tensor.dim(x, 0):
+                    joined = done[0]
+                    done[0] = clear_inactive_index_pool(pool_ids, pool_counts, num_tokens, joined)
+            handled = True
+        elif low >= 0 and high < slots and high - low + 1 <= INDEX_REQUEST_TILE:
+            rows = pl.cast(num_tokens, pl.INDEX)
+            pages = pl.max(1, pl.min(pl.tensor.dim(table, 1), (pl.cast(peak, pl.INDEX) + 127) // 128))
+            local_table = pl.create_tensor([pl.cast(high - low + 1, pl.INDEX), pages], dtype=pl.INT32)
+            owners = pl.create_tensor([rows], dtype=pl.INT32)
+            mapped = _copy_active_index_table(request_ids, table, owners, local_table, pl.cast(low, pl.INDEX), ready)
+            done[0] = _index_request_groups(
+                x, latent_payload, latent_scales, owners, lengths, cache, cache_scale, local_table, cos, sin,
+                query_weight, query_weight_scale, weight_projection, pool_ids, pool_counts, output,
+                num_tokens, mapped, pool=False, c2a=c2a, mask_window=c2a,
+            )
+            handled = True
+        elif low >= 0 and high < slots and num_tokens >= 512 and num_tokens <= INDEX_RESIDENT_QUERY_ROWS:
+            span = pl.cast(high - low + 1, pl.INDEX)
+            pages = pl.min(pl.tensor.dim(table, 1), (pl.cast(peak, pl.INDEX) + 127) // 128)
+            visible = pages * 128
+            # Dense decode uses one key bank. Streaming can shrink its two bands down to a ranking leaf.
+            key_budget = INDEX_REQUEST_TILE * INDEX_BAND_TILE
+            dense = visible <= TOPK_ORDER_WIDTH and span * ((visible + 255) // 256 * 256) <= 2 * key_budget
+            if not c2a:
+                dense = dense and visible <= pl.tensor.dim(pool_ids, 1) * CANDIDATE_BLOCK_SIZE
+            stream = visible > INDEX_STREAM_KEYS and visible <= TOPK_CACHED_PAGES * 128 and span <= key_budget // LEAF
+            if (dense or stream) and num_tokens % (span * INDEX_SCORE_SHARED_QUERIES) == 0:
+                rows = pl.cast(num_tokens, pl.INDEX)
+                if _regular_index_batch(request_ids, lengths, span, low, rows // span, peak, ready):
+                    packed_table = pl.create_tensor([span, pages], dtype=pl.INT32)
+                    packed_owners = pl.create_tensor([rows], dtype=pl.INT32)
+                    packed_ready = _copy_active_index_table(request_ids, table, packed_owners, packed_table, pl.cast(low, pl.INDEX), ready)
+                    present = _packed_pages_present(packed_table, pl.tensor.dim(cache, 0), visible, packed_ready, span)
+                    if stream or (not present and span <= key_budget // LEAF):
+                        done[0] = _packed_long_bands(
+                            x, latent_payload, latent_scales, packed_owners, lengths, cache, cache_scale, packed_table,
+                            cos, sin, query_weight, query_weight_scale, weight_projection, pool_ids, pool_counts,
+                            output, num_tokens, visible, packed_ready, c2a=c2a, slots=span, variable_band=True,
+                            mask_holes=not present, permuted_runs=False, crop_pages=False,
+                        )
+                        handled = True
+                    elif present:
+                        done[0] = _packed_dense_waves(
+                            x, latent_payload, latent_scales, packed_owners, lengths, cache, cache_scale, packed_table,
+                            cos, sin, query_weight, query_weight_scale, weight_projection, pool_ids, pool_counts,
+                            output, num_tokens, visible, packed_ready, c2a=c2a, slots=span,
+                        )
+                        handled = True
+                    if handled and not c2a and num_tokens < pl.tensor.dim(x, 0):
+                        published = done[0]
+                        done[0] = clear_inactive_index_pool(pool_ids, pool_counts, num_tokens, published)
+    if not handled:
+        done[0] = _index_request_groups(
+            x, latent_payload, latent_scales, request_ids, lengths, cache, cache_scale, table, cos, sin,
+            query_weight, query_weight_scale, weight_projection, pool_ids, pool_counts, output,
+            num_tokens, ready, pool=pool, c2a=c2a, mask_window=False,
+        )
+    return done[0]
+
+
+@pl.jit.inline(auto_scope=False)
+def _prefill_indexer_narrow(
+    x: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor, requests: pl.Tensor, lengths: pl.Tensor,
+    cache: pl.Tensor, cache_scale: pl.Tensor, table: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
+    wq: pl.Tensor, ws: pl.Tensor, wp: pl.Tensor, ids: pl.Tensor, counts: pl.Tensor, output: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32], ready: pl.Scalar[pl.TASK_ID], pool: pl.constexpr, c2a: pl.constexpr,
+):
+    return _index_request_groups(
+        x, payload, scales, requests, lengths, cache, cache_scale, table, cos, sin, wq, ws, wp,
+        ids, counts, output, num_tokens, ready, pool=pool, c2a=c2a, mask_window=False,
+    )
+
+
+def prefill_indexer_for_capacity(slots_per_dp):
+    """Choose the graph at build time when the model knows its per-DP slot capacity."""
+    return _prefill_indexer_narrow if 0 < slots_per_dp <= INDEX_REQUEST_TILE else prefill_indexer
 
 
 def golden_prefill_indexer(
@@ -1548,20 +3533,21 @@ def l2_prefill_indexer_validation(
             scaled = _scale_index_weights(weight_rows)
             pl.store(pl.set_validshape(scaled, rows, INDEX_H), [token, 0], weights)
     prepared = pl.system.task_dummy(deps=[query_tid, weight_tid])
-    decoded_keys, decode_tid = _decode_index_pages(cache, cache_scale, table, prepared, 0)
+    decoded_keys = pl.create_tensor([pl.tensor.dim(cache, 0) * 128, INDEX_DIM], dtype=pl.BF16)
+    decode_tid = _decode_index_pages(cache, cache_scale, table, decoded_keys, 0, prepared, 0, 0, packed_pages=False, packed_slots=0)
     scored = _prefill_index_scores(
         query, raw_weights, decoded_keys, table,
-        request_ids, lengths, scores, num_tokens, decode_tid,
+        request_ids, lengths, scores, scores, num_tokens, decode_tid,
         tile_n=128, query_tile=1, skip_short=False, head_rows=INDEX_H, materialize_padding=True,
-        ordered_keys=False, physical_pages=0,
+        ordered_keys=False, physical_pages=0, key_begin=0, compact=False, collect_blocks=False, packed_pages=False,
     )
     _select_paged_topk(
         scores, lengths, request_ids, table, pool_ids, pool_counts, pl.tensor.dim(cache, 0),
-        c1a, num_tokens, scored, pool=False, c2a=False,
+        c1a, num_tokens, scored, pool=False, c2a=False, direct_short=False, bf_scores=False,
     )
     _select_paged_topk(
         scores, lengths, request_ids, table, pool_ids, pool_counts, pl.tensor.dim(cache, 0),
-        c2a, num_tokens, scored, pool=False, c2a=True,
+        c2a, num_tokens, scored, pool=False, c2a=True, direct_short=False, bf_scores=False,
     )
     pool_ready = select_candidate_block_pool(scores, lengths, pool_ids, pool_counts, num_tokens, scored)
     pool_tokens = pl.tensor.dim(pool_ids, 0)
@@ -1570,15 +3556,16 @@ def l2_prefill_indexer_validation(
     compact_table = pl.create_tensor([pool_tokens, compact_pages], dtype=pl.INT32)
     compact_requests = pl.create_tensor([pool_tokens], dtype=pl.INT32)
     compact_lengths = pl.create_tensor([pool_tokens], dtype=pl.INT32)
+    valid_keys = pl.create_tensor([pool_tokens, compact_pages * 128], dtype=pl.FP32)
     compact_ready = _compact_pool_cache(
-        decoded_keys, table, request_ids, lengths, pool_ids, pool_counts,
-        compact, compact_table, compact_requests, compact_lengths, num_tokens, pool_ready,
+        cache, cache_scale, table, request_ids, lengths, pool_ids, pool_counts,
+        compact, valid_keys, compact_table, compact_requests, compact_lengths, num_tokens, pool_ready,
     )
     rescored = _prefill_index_scores(
         query, raw_weights, compact, compact_table,
-        compact_requests, compact_lengths, pool_scores, num_tokens, compact_ready,
+        compact_requests, compact_lengths, pool_scores, valid_keys, num_tokens, compact_ready,
         tile_n=128, query_tile=1, skip_short=False, head_rows=INDEX_H, materialize_padding=True,
-        ordered_keys=False, physical_pages=0,
+        ordered_keys=False, physical_pages=0, key_begin=0, compact=True, collect_blocks=False, packed_pages=False,
     )
     _select_c1a_topk(
         pool_scores, lengths, request_ids, table, pool_ids, pool_counts, pool_topk,
