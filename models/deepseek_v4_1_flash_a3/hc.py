@@ -958,6 +958,25 @@ def hc_sinkhorn_prefill(
     return ready
 
 
+@pl.jit.inline(auto_scope=False)
+def _hc_head_row(x_flat: pl.Tensor, pre_mix: pl.Tensor, output: pl.Tensor,
+                 src: pl.Scalar[pl.INDEX], dst: pl.Scalar[pl.INDEX]):
+    pre = pl.load(pre_mix, [src, 0], [1, HC_PAD], valid_shape=[1, HC_MULT])
+    pre0 = pl.tile.read(pre, [0, 0])
+    pre1 = pl.tile.read(pre, [0, 1])
+    pre2 = pl.tile.read(pre, [0, 2])
+    pre3 = pl.tile.read(pre, [0, 3])
+    for d0 in pl.pipeline(0, D, HEAD_D_TILE, stage=2):
+        x0 = pl.load(x_flat, [src, d0], [1, HEAD_D_TILE])
+        x1 = pl.load(x_flat, [src, D + d0], [1, HEAD_D_TILE])
+        x2 = pl.load(x_flat, [src, 2 * D + d0], [1, HEAD_D_TILE])
+        x3 = pl.load(x_flat, [src, 3 * D + d0], [1, HEAD_D_TILE])
+        y01 = pl.add(pl.mul(x0, pre0), pl.mul(x1, pre1))
+        y23 = pl.add(pl.mul(x2, pre2), pl.mul(x3, pre3))
+        value = pl.cast(pl.add(y01, y23), target_type=pl.BF16, mode="rint")
+        pl.store(value, [dst, d0], output)
+
+
 @pl.jit.inline
 def hc_head(
     x_hc: pl.Tensor,
@@ -972,25 +991,24 @@ def hc_head(
     for collapse_worker in pl.spmd(collapse_workers, name_hint="hc_collapse", allow_early_resolve=True):
         for block in pl.range(collapse_worker, collapse_tiles, collapse_workers):
             for t in pl.range(block * PRE_T_TILE, pl.min((block + 1) * PRE_T_TILE, t_dim)):
-                pre_tile = pl.load(pre_mix, [t, 0], [1, HC_PAD], valid_shape=[1, HC_MULT])
-                pre0 = pl.tile.read(pre_tile, [0, 0])
-                pre1 = pl.tile.read(pre_tile, [0, 1])
-                pre2 = pl.tile.read(pre_tile, [0, 2])
-                pre3 = pl.tile.read(pre_tile, [0, 3])
-                for d0 in pl.pipeline(0, D, HEAD_D_TILE, stage=2):
-                    x0 = pl.load(x_flat, [t, d0], [1, HEAD_D_TILE])
-                    x1 = pl.load(x_flat, [t, D + d0], [1, HEAD_D_TILE])
-                    x2 = pl.load(x_flat, [t, 2 * D + d0], [1, HEAD_D_TILE])
-                    x3 = pl.load(x_flat, [t, 3 * D + d0], [1, HEAD_D_TILE])
-                    y0 = pl.mul(x0, pre0)
-                    y1 = pl.mul(x1, pre1)
-                    y2 = pl.mul(x2, pre2)
-                    y3 = pl.mul(x3, pre3)
-                    y01 = pl.add(y0, y1)
-                    y23 = pl.add(y2, y3)
-                    y_tile = pl.add(y01, y23)
-                    y_bf16 = pl.cast(y_tile, target_type=pl.BF16, mode="rint")
-                    pl.store(y_bf16, [t, d0], output)
+                _hc_head_row(x_flat, pre_mix, output, t, t)
+    return output
+
+
+@pl.jit.inline(auto_scope=False)
+def hc_head_at_rows(x_hc: pl.Tensor, pre_mix: pl.Tensor, row_indices: pl.Tensor, output: pl.Tensor):
+    source_rows = pl.tensor.dim(x_hc, 0)
+    rows = pl.tensor.dim(output, 0)
+    x_flat = pl.reshape(x_hc, [source_rows, HC_DIM])
+    workers = pl.min(rows, pl.system.available_aiv_count())
+    for worker in pl.spmd(workers, name_hint="prefill_selected_collapse"):
+        for row in pl.range(worker, rows, workers):
+            raw = pl.read(row_indices, [row])
+            if raw >= 0:
+                source = pl.cast(pl.min(raw, source_rows - 1), pl.INDEX)
+                _hc_head_row(x_flat, pre_mix, output, source, row)
+            else:
+                pl.store(pl.tile.full([1, D], dtype=pl.BF16, value=0.0), [row, 0], output)
     return output
 
 

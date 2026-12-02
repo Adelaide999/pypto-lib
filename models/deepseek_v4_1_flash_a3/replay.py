@@ -186,7 +186,7 @@ def run_request(
                     if not active and rank // C.TP_SIZE not in dirty_groups:
                         if name in ("embedding", "engram_lookup"):
                             continue
-                    if name == "logit_rows" and rank != owner:
+                    if name == "logit_rows" and (rank != owner or step < 0):
                         value = inputs[False][name]
                     runtime.copy_to(ranks[index][rank][name].data_ptr, value.data_ptr(),
                                     value.numel() * value.element_size(), worker_id=rank)
@@ -209,7 +209,9 @@ def run_request(
             if profile_dir is not None:
                 marker["profiled"] = True
             print("A3_ENGINE_BEGIN", json.dumps(marker), flush=True)
-            program_args = [arguments[index][name] for name in names[index]]
+            sample_dp_mask = (1 << request["dp_rank"]) if step == 0 else 0
+            program_args = [sample_dp_mask if name == "sample_dp_mask" else arguments[index][name]
+                            for name in names[index]]
             if profile_dir is not None:
                 runtime.run_profiled_step(programs[index], *program_args, config=config, directory=profile_dir / step_name(step))
             else:

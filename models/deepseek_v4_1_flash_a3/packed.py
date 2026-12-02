@@ -211,6 +211,7 @@ class PackedSession:
     def _dispatch(self, groups, index, capacity, *, sampled_ids=False):
         g = self.graphs
         selections = []
+        sample_dp_mask = 0
         with ThreadPoolExecutor(max_workers=C.TP_SIZE) as workers:
             for dp, group in enumerate(groups):
                 owner = dp * C.TP_SIZE
@@ -224,6 +225,8 @@ class PackedSession:
                     if index not in self._idle_values:
                         self._idle_values[index] = self._inputs([], index, capacity)
                     values, sampled, count = self._idle_values[index]
+                if not index and sampled:
+                    sample_dp_mask |= 1 << dp
                 selections.extend((handle, owner, row) for row, (handle, _) in enumerate(sampled))
                 if index:
                     for image in (1, 2):
@@ -239,7 +242,7 @@ class PackedSession:
                 else:
                     self._upload_prefill_group(owner, values, workers)
         self._active_dps[index] = {dp for dp, group in enumerate(groups) if group}
-        args = [g.arguments[index][name] for name in g.names[index]]
+        args = [sample_dp_mask if name == "sample_dp_mask" else g.arguments[index][name] for name in g.names[index]]
         g.runtime.run(g.programs[index], *args, config=g.config)
         result = {}
         for handle, rank, row in selections:

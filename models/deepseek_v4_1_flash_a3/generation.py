@@ -230,12 +230,10 @@ def open_resident_graphs(
     programs = [DistributedCompiledProgram.from_dir(path, backend_type=config.backend_type,
                 execution_mode=config.execution_mode, distributed_config=config.distributed_config)
                 for path in program_dirs]
-    names = [[parameter.name.removesuffix("__ssa_v0") for parameter in program._get_metadata()[0]]
-             for program in programs]
-    prepare_windows = [phase_names[-1] == "execute_layers" for phase_names in names]
-    for phase_names, supported in zip(names, prepare_windows, strict=True):
-        if supported:
-            phase_names.pop()
+    control_defaults = {"execute_layers": 1, "sample_dp_mask": (1 << C.DP_SIZE) - 1}
+    parameters = [{p.name.removesuffix("__ssa_v0"): p for p in program._get_metadata()[0]} for program in programs]
+    names = [list(params) for params in parameters]  # Dispatch in the compiled ABI order.
+    tensor_params = [{name: p for name, p in params.items() if name not in control_defaults} for params in parameters]
     cache_names = set(DECODE_CACHE_NAMES.values())
     constants = set(weights.tensor_layouts) | cache_names | {"freqs_cos", "freqs_sin"}
     counts = {name: torch.zeros(16, dtype=torch.int32).share_memory_()
@@ -286,7 +284,7 @@ def open_resident_graphs(
             views = decode_cache_views(initial_cache)
             for rank in range(16):
                 memory.phase = "weight_load"
-                for name in names[0]:
+                for name in tensor_params[0]:
                     if name in weights.tensor_layouts or name in outputs:
                         shape, dtype = weights.tensor_layouts[name] if name in weights.tensor_layouts else outputs[name]
                         handle = runtime.alloc_tensor(shape, dtype, worker_id=rank)
@@ -295,7 +293,7 @@ def open_resident_graphs(
                         handle = runtime.alloc_tensor(value.shape, value.dtype, init=value, worker_id=rank)
                     ranks[0][rank][name] = handle
                 input_views = decode_inputs.bind(runtime, rank)
-                for name in names[1]:
+                for name in tensor_params[1]:
                     if name in counts:
                         continue
                     if name in DECODE_CACHE_NAMES:
@@ -329,29 +327,25 @@ def open_resident_graphs(
                 for rank in range(16) for target, source in DECODE_CACHE_NAMES.items()
             )
             arguments = []
-            for index in range(2):
-                parameters = programs[index]._get_metadata()[0]
-                if prepare_windows[index]:
-                    parameters = parameters[:-1]
+            for index, params in enumerate(tensor_params):
                 stacked = {
                     name: resident_graph_argument([rank[name] for rank in ranks[index]], tuple(range(16)), param)
-                    for name, param in zip(names[index], parameters, strict=True) if name not in counts
+                    for name, param in params.items() if name not in counts
                 }
                 stacked.update(counts if index == 1 else {})
+                stacked.update({key: default for key, default in control_defaults.items() if key in names[index]})
                 arguments.append(stacked)
             reserve_times = {}
-            for phase, supported in enumerate(prepare_windows):
-                if not supported:
+            for phase, phase_names in enumerate(names):
+                if "execute_layers" not in phase_names:
                     continue
-                phase_args = [arguments[phase][name] for name in names[phase]]
+                phase_args = [0 if name in control_defaults else arguments[phase][name] for name in phase_names]
                 name = ("prefill", "decode")[phase]
                 print("A3_RESERVE_WINDOWS_BEGIN", name, flush=True)
                 before_reserve = time.monotonic()
-                runtime.run(programs[phase], *phase_args, 0, config=config)
+                runtime.run(programs[phase], *phase_args, config=config)
                 reserve_times[name] = time.monotonic() - before_reserve
                 print("A3_RESERVE_WINDOWS_END", name, flush=True)
-                arguments[phase]["execute_layers"] = 1
-                names[phase].append("execute_layers")
             report["window_reservation_seconds"] = reserve_times
             report["initialization_seconds"] = time.monotonic() - load_start
             report["allocator_committed_bytes_per_rank"] = [runtime.committed_device_memory(rank)

@@ -63,7 +63,7 @@ from .hc import hc_head, hc_pre, hc_pre_prefill, zero_bf16_padding
 from .input_pack import HIDDEN_TILE, gather_rows, pack_x_hc, prepare_compressed_lens
 from .rope import ROPE_ROWS_DYN, materialize_rope_rows
 from .engram import ENGRAM_K, KV_OUT, prefill_engram_from_rows
-from .lm_head import GROUP_LOGIT_ROWS, final_output
+from .lm_head import GROUP_LOGIT_ROWS, prefill_final_output
 from .moe import moe_sublayer, prefill_ffn_restore
 from .moe import AUX_WIDTH, SIGNAL_PAD, clear_moe_signals
 from .moe import prepare_prefill_routes
@@ -570,6 +570,7 @@ def l2_prefill_fwd(
     ffn_window: pld.DistributedTensor[[C.PREFILL_MAX_TOKENS, D], pl.BF16],
     ffn_arrived: pld.DistributedTensor[[C.TP_SIZE, 1], pl.INT32],
     rank: pl.Scalar[pl.INT32],
+    sample_dp_mask: pl.Scalar[pl.INT32],
 ):
     """Run both CED stages and retire communication signals after the decoder."""
     compressed_cache.bind_dynamic(1, PAGES)
@@ -786,11 +787,11 @@ def l2_prefill_fwd(
     retire_prefill_signals(x_hc_out, ffn_arrived, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE)
     clear_moe_signals(x_hc_out, arrived, data_arrived, combine_arrived, anchor_indices=(0, 0, 0))
     retire_prefill_signals(x_hc_out, attention_arrived, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE)
-    final_logits, final_sampled_ids = final_output(
+    final_logits, final_sampled_ids = prefill_final_output(
         final_hidden, final_pre, final_norm_weight, lm_head_weight,
         logit_rows, logits, sampled_ids,
         head_hidden, head_hidden_done, head_logits, head_logits_done,
-        rank // TP_SIZE * TP_SIZE, rank % TP_SIZE, 1, 1,
+        rank // TP_SIZE * TP_SIZE, rank % TP_SIZE, sample_dp_mask,
     )
     return final_logits, final_sampled_ids
 
@@ -885,6 +886,7 @@ def l3_prefill_fwd(
     logits: pl.Out[pl.Tensor[[RANKS, 16, VOCAB], pl.FP32]],
     sampled_ids: pl.Out[pl.Tensor[[RANKS, 16, 8], pl.INT32]],
     execute_layers: ExecutionFlag = 1,
+    sample_dp_mask: ExecutionFlag = (1 << C.DP_SIZE) - 1,
 ):
     """Append one DP4/TP4/EP16 chunk and return its final state/logits.
 
@@ -918,6 +920,8 @@ def l3_prefill_fwd(
     completed pair positions. state_block_table maps requests to source-local
     state blocks shared across three independent C2A source slices; -1 is inactive.
     logit_rows indexes the decoder replay slab; -1 disables that output row.
+    Bit d of sample_dp_mask enables the LM head on all TP peers of DP d.
+    Clear it when the group has no requested logits. Its output tensors are zeroed.
 
     Preserve all seven InOut cache tensors across chunks and decode. Their
     source/page dimensions can be flattened into decode pool views.
@@ -1010,7 +1014,7 @@ def l3_prefill_fwd(
                 attention_window, attention_arrived,
                 head_hidden, head_hidden_done, head_logits, head_logits_done,
                 ffn_window, ffn_arrived,
-                rank, device=rank,
+                rank, sample_dp_mask, device=rank,
             )
 
 

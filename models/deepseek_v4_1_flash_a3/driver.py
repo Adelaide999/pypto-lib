@@ -65,9 +65,9 @@ def build_specs(function, *, mode, capacity, history_capacity=HISTORY_CAPACITY, 
 
     specs = []
     for name, parameter in inspect.signature(function._func).parameters.items():
-        if name == "execute_layers":
+        if name in ("execute_layers", "sample_dp_mask"):
             if prepare_windows:
-                specs.append(ScalarSpec(name, torch.int32, 1, compile_runtime=True))
+                specs.append(ScalarSpec(name, torch.int32, parameter.default, compile_runtime=True))
             continue
         annotation = parameter.annotation
         dtype_name = str(annotation.dtype).split(".")[-1].upper().replace("BFLOAT16", "BF16").replace("FLOAT32", "FP32")

@@ -26,7 +26,8 @@ from models.deepseek_v4_1_flash_a3.weights import ENGRAM_K, Checkpoint, forward_
 
 
 @pytest.mark.parametrize("finish_b", [True, False])
-def test_packed_prefill_returns_completed_requests_and_expires_released_handles(finish_b):
+@pytest.mark.parametrize("sampled_ids", [False, True])
+def test_packed_prefill_returns_completed_requests_and_expires_released_handles(finish_b, sampled_ids):
     capacity = c.BLOCK_SIZE
     context = 2 * c.BLOCK_SIZE
     slots = 2
@@ -42,10 +43,12 @@ def test_packed_prefill_returns_completed_requests_and_expires_released_handles(
     staging = {"prefill_" + name: torch.stack((value, value)) for name, value in inputs.items()}
     device_inputs = [{name: value.clone() for name, value in inputs.items()} for _ in range(c.TP_SIZE)]
     device_logits = torch.zeros(slots, 3, dtype=torch.float32)
+    sampled = torch.zeros(slots, 8, dtype=torch.int32)
     initial_cache = torch.zeros(1, slots * context // capacity, capacity, dtype=torch.bfloat16)
     device_cache = initial_cache.clone()
     ranks = [{name: SimpleNamespace(data_ptr=field.data_ptr()) for name, field in image.items()}
              for image in device_inputs]
+    ranks[0]["sampled_ids"] = SimpleNamespace(data_ptr=sampled.data_ptr())
     ranks[0]["logits"] = SimpleNamespace(data_ptr=device_logits.data_ptr())
     ranks[0]["window_cache"] = SimpleNamespace(data_ptr=device_cache.data_ptr())
 
@@ -55,14 +58,16 @@ def test_packed_prefill_returns_completed_requests_and_expires_released_handles(
     def copy_from(dst, src, size, *, worker_id, src_offset=0):
         ctypes.memmove(dst, src + src_offset, size)
 
-    def run(program, *, config):
+    def run(program, sample_dp_mask, *, config):
         owner = device_inputs[0]
+        assert sample_dp_mask == int((owner["logit_rows"][:slots] >= 0).any())
         cache = device_cache.flatten()
         for index, row in enumerate(owner["logit_rows"][:slots].tolist()):
             if row >= 0:
                 device_logits[index, 0] = owner["position_ids"][0, row]
                 device_logits[index, 1] = owner["embedding"][row, 0]
                 device_logits[index, 2] = cache[owner["window_indices"][0, row, 0]]
+        sampled[:, 0] = device_logits.argmax(dim=1)
         destinations = owner["window_slots"][0]
         active = destinations >= 0
         cache[destinations[active]] = owner["embedding"][active, 0]
@@ -71,12 +76,12 @@ def test_packed_prefill_returns_completed_requests_and_expires_released_handles(
         return ids[:, None].expand(-1, c.FLASH.hidden_size).to(torch.bfloat16)
 
     graphs = SimpleNamespace(
-        host_io={"idle_inputs": (inputs, {}), "logits": torch.empty(1, 3), **staging},
+        host_io={"idle_inputs": (inputs, {}), "logits": torch.empty(1, 3), "sampled_ids": torch.empty(8, dtype=torch.int32), **staging},
         host_cache=[{"window_cache": initial_cache}] + [{} for _ in range(c.TP_SIZE - 1)], ranks=[ranks],
         runtime=SimpleNamespace(copy_to=copy_to, copy_from=copy_from, run=run),
         weights=SimpleNamespace(lookup_rows=embed),
         engram=SimpleNamespace(lookup=lambda ids, n, offset, **kw: torch.zeros(2, n, ENGRAM_K), history={}),
-        programs=("prefill",), arguments=({},), names=((),), config=None,
+        programs=("prefill",), arguments=({"sample_dp_mask": 0},), names=(("sample_dp_mask",),), config=None,
     )
     session = PackedSession(graphs, slots, context, (capacity, 16))
     a = session.admit("a", 0, capacity + 1)
@@ -84,11 +89,11 @@ def test_packed_prefill_returns_completed_requests_and_expires_released_handles(
     assert session.advance_batch("prefill", [(a, [11] * capacity)]) == {}
     with pytest.raises(ValueError, match="completed Prefill"):
         session.advance_batch("decode", [(a, [99])])
-    completed = session.advance_batch("prefill", [(a, [33]), (b, [22, 23])])
+    completed = session.advance_batch("prefill", [(a, [33]), (b, [22, 23])], sampled_ids=sampled_ids)
     assert list(completed) == ([a, b] if finish_b else [a])
-    assert completed[a].tolist() == [capacity, 33, 11]
+    assert (completed[a] == 0 if sampled_ids else completed[a].tolist() == [capacity, 33, 11])
     if finish_b:
-        assert completed[b].tolist() == [1, 23, 0]
+        assert (completed[b] == 1 if sampled_ids else completed[b].tolist() == [1, 23, 0])
     session.release(a)
     replacement = session.admit("a", 0, 1)
     with pytest.raises(ValueError, match="Expired"):
