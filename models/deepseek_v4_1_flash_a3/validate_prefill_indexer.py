@@ -27,7 +27,7 @@ from .dsl_types import CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN, INDEX_POOL_BLOCKS_DYN, 
 from .prefill_indexer import (
     D, HEAD_DIM, IDX_PACKED, IDX_SCALES, INDEX_DIM, INDEX_H, INDEX_QUERY_WIDTH, INDEX_TOPK, Q_LORA, ROPE_DIM,
     golden_prefill_indexer, golden_select_candidate_block_pool, index_pool_block_capacity, prefill_indexer,
-    project_index_weights,
+    project_index_weights, published_pool_covers_history,
 )
 from .quant import dequantize_mxfp4_cache, dequantize_mxfp8_cache, quantize_mxfp4_cache, quantize_mxfp8_cache
 from .sparse_attention import KEY_TILE, LOCAL_H, TOKEN_TILE, attend_packed, golden_paged_sparse_attention
@@ -51,6 +51,12 @@ CASES = {
     "pool-sparse": (1048576, [(1, 33005), (1, 33117), (0, 1048573), (0, 1048576)]),
     "pool-holes": (1048576, [(2, 0), (2, 513), (2, 32769), (1, 1048573)]),
     "pool-dense": (8192, [(1, 511), (1, 513), (1, 8001), (0, 8192)]),
+    # A dense filtered consumer straddles the score-bank boundary. Keep dirty inactive rows.
+    "pool-two-bands": (32768, [(0, 16383), (0, 16384), (0, 16385)] +
+                       [(0, 32643 + i) for i in range(126)]),
+    "pool-two-bands-clean": (32768, [(0, 24449 + i) for i in range(128)]),
+    "published-covered": (32768, [(0, 512), (0, 16383), (0, 16384)]),
+    "published-partial": (32768, [(0, 16384), (1, 16385)]),
     "published-pool": (65536, [(2, 32767), (2, 32768), (2, 32769), (1, 1025), (1, 513)]),
     "published-interleaved": (65536, [(2, 32769), (1, 512), (2, 33005), (1, 1025), (2, 65535)]),
     "many-slots": (65536, [(32, 32769), (1, 1025), (31, 16385), (32, 33005), (34, 0), (1, 513)]),
@@ -210,16 +216,24 @@ def check_indexer(
             x, payload, scales_q, requests, lengths, cache, scales, table, sin, cos, wq, wscale, wp,
             ids, counts, first_output, active, initial, pool=False, c2a=False,
         )
-    selected = prefill_indexer(
-        x, payload, scales_q, requests, lengths, cache, scales, table, cos, sin, wq, wscale, wp,
-        ids, counts, indices, active, initial, pool=_POOL, c2a=_C2A,
-    )
+    selected = pl.array.create(1, pl.TASK_ID)
+    if _PUBLISHED and published_pool_covers_history(lengths, active, pl.tensor.dim(table, 1), pl.tensor.dim(ids, 1)):
+        selected[0] = prefill_indexer(
+            x, payload, scales_q, requests, lengths, cache, scales, table, cos, sin, wq, wscale, wp,
+            ids, counts, indices, active, initial, pool=False, c2a=False,
+        )
+    else:
+        selected[0] = prefill_indexer(
+            x, payload, scales_q, requests, lengths, cache, scales, table, cos, sin, wq, wscale, wp,
+            ids, counts, indices, active, initial, pool=_POOL, c2a=_C2A,
+        )
     if _ATTEND:
         if active > 0:
             live = pl.cast(pl.min(active, pl.tensor.dim(x, 0)), pl.INT32)
+            indices_ready = selected[0]
             attend_packed(
                 attn_q, wi, window, ws, indices, compressed, cs, sink, attended,
-                live, selected, KEY_TILE, TOKEN_TILE, 0,
+                live, indices_ready, KEY_TILE, TOKEN_TILE, 0,
             )
     return ids, counts, indices, attended
 
@@ -266,9 +280,12 @@ def make_specs(case):
             for slot in range(slots):
                 offset, count = (split, pages - split) if slot in WIDE_SCALE_SLOTS[case] else (0, split)
                 table[slot] = permutation[offset + (logical + slot * 29) % count]
-        dense = case in {"pool-sparse", "dense-page-tail", "c2a-dense-page-tail", "dense-band-ties"}
+        dense = case in {"pool-sparse", "pool-two-bands-clean", "dense-page-tail", "c2a-dense-page-tail", "dense-band-ties"}
         if case in PACKED_LONG_CASES:
             dense = not case.endswith("-hole")
+        if case == "pool-two-bands":
+            table[0, 128] = -1
+            table[0, 254] = pages
         if case == "c2a-b8-interval-tail":
             table[:, -1] = -1
         if "-workload-ragged-" in case:
@@ -316,6 +333,8 @@ def make_specs(case):
             wide = (124 + torch.arange(128 * IDX_SCALES) % 7).to(torch.uint8).reshape(1, 128, 1, IDX_SCALES)
             scales[physical] = wide
     latent = random(rows, Q_LORA)
+    if case.startswith("pool-two-bands"):
+        latent[0].zero_()
     if case in {"stream-ties", "band-ties", "dense-band-ties"} or (case in PACKED_LONG_CASES and case.endswith("-ties")):
         latent.zero_()
     req = torch.tensor([slot for slot, _ in runs] + [-1] * tail, dtype=torch.int32)
@@ -328,6 +347,9 @@ def make_specs(case):
             blocks = (length + 7) // 8
             stride = 1 if case == "pool-dense" else max(2, blocks // 93)
             selected = sorted(set(range(0, blocks, stride)) | {blocks - 1}) if blocks else []
+            if case.startswith("pool-two-bands"):
+                # Include the partial last block and sample both sides of the split.
+                selected = torch.linspace(0, blocks - 1, min(blocks, capacity), dtype=torch.float64).long().tolist()
             if case == "pool-holes" and blocks > 4:
                 selected = sorted(set(selected) | {0, 16, 64}) if blocks > 64 else selected
                 selected = [block for block in selected if block < blocks - 1]

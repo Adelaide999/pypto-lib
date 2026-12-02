@@ -74,6 +74,7 @@ from .o_proj import retire_prefill_signals, prefill_tp_output_all_reduce
 from .prefill_c2a_full import prefill_c2a_full_attention
 from .prefill_c2a_reuse import prefill_c2a_reuse_attention
 from .prefill_c1a_reindex import prefill_c1a_reindex_attention
+from .prefill_indexer import published_pool_covers_history
 from .prefill_c1a_reuse import prefill_c1a_reuse_attention
 from .rmsnorm import prefill_rms_norm
 
@@ -96,8 +97,6 @@ HEAD_DIM = M.head_dim
 INDEX_DIM = M.index_head_dim
 INDEX_H = M.index_n_heads
 INDEX_TOPK = M.index_topk
-INDEX_POOL_BLOCKS = M.candidate_topk_blocks
-POOL_BLOCK_SIZE = M.candidate_block_size
 MOE_ROUNDS = (CAPACITY + MOE_TOKENS * TP_SIZE - 1) // (MOE_TOKENS * TP_SIZE)
 LOCAL_MOE_ROWS = MOE_ROUNDS * MOE_TOKENS
 LOCAL_H = M.num_attention_heads // C.TP_SIZE
@@ -616,6 +615,11 @@ def l2_prefill_fwd(
     gather_ready = pl.system.task_dummy(deps=[])
     first_layer = pl.read(layer_range, [0])
     last_layer = pl.read(layer_range, [1])
+    full_reindex = False
+    if first_layer <= 20 and last_layer > 24:
+        full_reindex = published_pool_covers_history(
+            c1a_compressed_lens, decoder_count, pl.tensor.dim(c1a_index_block_table, 1), pl.tensor.dim(pool_block_ids, 1),
+        )
     if first_layer == 0:
         pack_x_hc(embedding_ids, embedding, initial_hidden)
     else:
@@ -743,9 +747,7 @@ def l2_prefill_fwd(
                     mode = 3
                 elif layer % 4 == 0:
                     mode = 4
-                    # A pool published in this replay contains every causal block when all fit.
-                    history_blocks = pl.tensor.dim(c1a_index_block_table, 1) * 128 // POOL_BLOCK_SIZE
-                    if first_layer <= 20 and history_blocks <= pl.tensor.dim(pool_block_ids, 1) and history_blocks <= INDEX_POOL_BLOCKS:
+                    if full_reindex:
                         mode = 3
             elif layer >= 2:
                 cache_slot = (layer - 2) // 6
