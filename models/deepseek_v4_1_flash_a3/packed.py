@@ -102,7 +102,7 @@ class PackedSession:
         g.engram.history.pop(handle, None)
         del self.history[handle.request_id]
 
-    def advance_batch(self, phase, queries):
+    def advance_batch(self, phase, queries, *, sampled_ids=False):
         """Run (handle, token IDs) pairs in caller order. Return sampled rows keyed by handle."""
         self._ready()
         if phase not in ("prefill", "decode"):
@@ -131,7 +131,7 @@ class PackedSession:
         # All admission errors above leave the session reusable. Failure during staging or execution
         # may have changed Engram history or device caches. Do not retry against that state.
         try:
-            result = self._dispatch(groups, index, capacity)
+            result = self._dispatch(groups, index, capacity, sampled_ids=sampled_ids)
         except BaseException:
             self.failed = True
             raise
@@ -208,7 +208,7 @@ class PackedSession:
                           identity_rows=order, replay_rows=order)
         return values, sampled, count
 
-    def _dispatch(self, groups, index, capacity):
+    def _dispatch(self, groups, index, capacity, *, sampled_ids=False):
         g = self.graphs
         selections = []
         with ThreadPoolExecutor(max_workers=C.TP_SIZE) as workers:
@@ -243,6 +243,13 @@ class PackedSession:
         g.runtime.run(g.programs[index], *args, config=g.config)
         result = {}
         for handle, rank, row in selections:
+            if sampled_ids:
+                sample = g.host_io["sampled_ids"]
+                dst = g.ranks[index][rank]["sampled_ids"]
+                g.runtime.copy_from(sample.data_ptr(), dst.data_ptr, sample.element_size(),
+                                    src_offset=row * sample.nbytes, worker_id=rank)
+                result[handle] = int(sample[0])
+                continue
             logits = g.host_io["logits"][0]
             dst = g.ranks[index][rank]["logits"]
             g.runtime.copy_from(logits.data_ptr(), dst.data_ptr, logits.nbytes, src_offset=row * logits.nbytes,

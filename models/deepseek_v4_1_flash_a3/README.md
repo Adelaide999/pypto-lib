@@ -117,3 +117,6 @@ An intermediate prompt chunk yields no logits for that request. Omitted
 requests retain their pages and history. Release a finished or cancelled
 request after its dispatch returns. Reusing its ID creates a new handle.
 After a device or reset failure, close the session.
+
+For continuous batching, `batch.BatchScheduler` accepts a `PackedSession` and
+redistributes unused Prefill capacity among requests on the same DP group.

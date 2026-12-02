@@ -291,48 +291,30 @@ def prefill_attention(
 
 
 @pl.jit.inline(auto_scope=False)
-def _pack_moe_round_inputs(
-    x_hc: pl.Tensor,
-    pre_mix: pl.Tensor,
-    round_hidden: pl.Tensor,
-    round_pre: pl.Tensor,
-    begin: pl.Scalar[pl.INDEX],
-    rows: pl.Scalar[pl.INDEX],
-    active: pl.Scalar[pl.INDEX],
-    reuse_ready: pl.Scalar[pl.TASK_ID],
-):
-    """Materialize a zero-padded input slab."""
-    capacity = pl.tensor.dim(x_hc, 0)
-    source_hidden = pl.reshape(x_hc, [capacity, HC_DIM])
-    source_pre = pl.reshape(pre_mix, [1, capacity * HC_MULT])
-    packed = pl.reshape(round_hidden, [rows, HC_DIM])
-    packed_pre = pl.reshape(round_pre, [1, rows * HC_MULT])
-    pack_workers = pl.max(1, pl.min(rows // 4 * (HC_DIM // 1024), pl.system.available_aiv_count()))
-    with pl.spmd(pack_workers, name_hint="moe_round_pack", deps=[reuse_ready]) as packed_ready:
+def _pad_moe_round_output(output_flat: pl.Tensor, next_pre_mix: pl.Tensor, begin: pl.Scalar[pl.INDEX],
+                          physical_rows: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INDEX],
+                          completed: pl.Scalar[pl.TASK_ID]):
+    """Clear inactive residuals and preserve the empty slab's first 16 pre-mix rows."""
+    pad_rows = physical_rows - active
+    blocks = (pad_rows + 3) // 4 * (HC_DIM // 1024)
+    workers = pl.min(blocks, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="moe_round_padding", deps=[completed]) as padded:
         worker = pl.tile.get_block_idx()
-        for block in pl.range(worker, rows // 4 * (HC_DIM // 1024), pack_workers):
-            row = block // (HC_DIM // 1024) * 4
+        for block in pl.range(worker, blocks, workers):
+            offset = block // (HC_DIM // 1024) * 4
             column = block % (HC_DIM // 1024) * 1024
-            live = pl.max(0, pl.min(4, active - row))
-            if live > 0:
-                source = pl.load(source_hidden, [begin + row, column], [4, 1024], valid_shape=[live, 1024])
-                values = pl.fillpad(source, pad_value=pl.PadValue.zero)
-                pl.store(pl.set_validshape(values, 4, 1024), [row, column], packed)
-            else:
-                empty = pl.tile.full([4, 1024], dtype=pl.FP32, value=0.0)
-                pl.store(empty, [row, column], packed)
-        for tile in pl.range(worker, rows // 16, pack_workers):
-            offset = tile * 16
-            live_pre = pl.max(0, pl.min(16, active - offset)) * HC_MULT
-            if live_pre > 0:
-                start = (begin + offset) * HC_MULT
-                factors = pl.load(source_pre, [0, start], [1, 16 * HC_MULT], valid_shape=[1, live_pre])
-                complete_pre = pl.fillpad(factors, pad_value=pl.PadValue.zero)
-                pl.store(pl.set_validshape(complete_pre, 1, 16 * HC_MULT), [0, offset * HC_MULT], packed_pre)
-            else:
-                empty = pl.tile.full([1, 16 * HC_MULT], dtype=pl.FP32, value=0.0)
-                pl.store(empty, [0, offset * HC_MULT], packed_pre)
-    return packed_ready
+            zeros = pl.tile.full([4, 1024], dtype=pl.FP32, value=0.0)
+            pl.store(pl.set_validshape(zeros, pl.min(4, pad_rows - offset), 1024),
+                     [begin + active + offset, column], output_flat)
+        # The layer-wide mHC pre owns the mix for every row of a nonempty slab.
+        if active == 0:
+            for tile in pl.range(worker + 1, physical_rows // 16, workers):
+                mix = pl.load(next_pre_mix, [begin, 0], [1, 8], valid_shape=[1, HC_MULT])
+                mix = pl.set_validshape(mix, 1, 8)
+                target = pl.tile.create([16, 8], dtype=pl.FP32)
+                mixes = pl.col_expand(target, mix)
+                pl.store(pl.set_validshape(mixes, 16, HC_MULT), [begin + tile * 16, 0], next_pre_mix)
+    return padded
 
 
 @pl.jit.inline(auto_scope=False)
@@ -390,8 +372,6 @@ def _prefill_moe(
     combine_arrived: pld.DistributedTensor[
         [RANKS, LOCAL_EXPERTS, SIGNAL_PAD], pl.INT32
     ],
-    slab_hidden: pl.Tensor[[MOE_TOKENS * TP_SIZE, HC_MULT, D], pl.FP32],
-    slab_pre: pl.Tensor[[MOE_TOKENS * TP_SIZE, HC_MULT], pl.FP32],
     slab_mixed: pl.Tensor[[MOE_TOKENS * TP_SIZE, D], pl.BF16],
     ffn_input_rows: pl.Tensor[[T_DYN, D], pl.BF16],
     ffn_post_rows: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
@@ -432,19 +412,11 @@ def _prefill_moe(
             begin = round_id * round_tokens
             physical_rows = pl.min(round_tokens, capacity - begin)
             active = pl.max(0, pl.min(round_tokens, num_tokens - begin))
-            rows = physical_rows
-            if active == 0:
-                rows = pl.min(physical_rows, 16)
-            round_ready = completion[0]
-            if active == round_tokens and rows == round_tokens:
-                hidden_view = pl.slice(x_hc, [round_tokens, HC_MULT, D], [begin, 0, 0])
-                pre_view = pl.slice(pre_mix, [round_tokens, HC_MULT], [begin, 0])
-                round_hidden = pl.slice(hidden_view, [rows, HC_MULT, D], [0, 0, 0])
-                round_pre = pl.slice(pre_view, [rows, HC_MULT], [0, 0])
-            else:
-                round_hidden = pl.slice(slab_hidden, [rows, HC_MULT, D], [0, 0, 0])
-                round_pre = pl.slice(slab_pre, [rows, HC_MULT], [0, 0])
-                _pack_moe_round_inputs(x_hc, pre_mix, round_hidden, round_pre, begin, rows, active, round_ready)
+            # EP handles remote routes even for an empty source. The TP completion
+            # anchor needs one addressable row; all other local rows follow active.
+            rows = pl.max(1, active)
+            round_hidden = pl.slice(x_hc, [rows, HC_MULT, D], [begin, 0, 0])
+            round_pre = pl.slice(pre_mix, [rows, HC_MULT], [begin, 0])
             round_output = pl.slice(x_next, [rows, HC_MULT, D], [begin, 0, 0])
             round_next = pl.slice(next_pre_mix, [rows, HC_MULT], [begin, 0])
             round_mixed = pl.slice(slab_mixed, [rows, D], [0, 0])
@@ -486,24 +458,10 @@ def _prefill_moe(
                 pre_anchor = pl.read(round_next, [0, 0])
                 pl.write(round_next, [0, 0], pre_anchor)
             completion[0] = completed
-            if rows < physical_rows:
-                padding_workers = pl.max(1, pl.min((physical_rows - rows) // 4 * (HC_DIM // 1024), pl.system.available_aiv_count()))
-                with pl.spmd(padding_workers, name_hint="moe_empty_round_padding", deps=[completed]) as padded:
-                    worker = pl.tile.get_block_idx()
-                    for block in pl.range(worker, (physical_rows - rows) // 4 * (HC_DIM // 1024), padding_workers):
-                        row = rows + block // (HC_DIM // 1024) * 4
-                        column = block % (HC_DIM // 1024) * 1024
-                        zero_row = pl.load(output_flat, [begin, column], [1, 1024])
-                        target = pl.tile.create([4, 1024], dtype=pl.FP32)
-                        repeated = pl.col_expand(target, zero_row)
-                        pl.store(repeated, [begin + row, column], output_flat)
-                    for tile in pl.range(worker, (physical_rows - rows) // 16, padding_workers):
-                        mix = pl.load(next_pre_mix, [begin, 0], [1, 8], valid_shape=[1, HC_MULT])
-                        mix = pl.set_validshape(mix, 1, 8)
-                        target_mix = pl.tile.create([16, 8], dtype=pl.FP32)
-                        mixes = pl.col_expand(target_mix, mix)
-                        pl.store(pl.set_validshape(mixes, 16, HC_MULT), [begin + rows + tile * 16, 0], next_pre_mix)
-                completion[0] = padded
+            if active < physical_rows:
+                completion[0] = _pad_moe_round_output(
+                    output_flat, next_pre_mix, begin, physical_rows, active, completed,
+                )
     return completion[0]
 
 
@@ -667,8 +625,6 @@ def l2_prefill_fwd(
     # Reuse mHC rows across layers and bounded MoE slabs across rounds.
     attn_hidden = attn_hc_out
     attn_pre = pl.create_tensor([CAPACITY, HC_MULT], dtype=pl.FP32)
-    slab_hidden = pl.create_tensor([MOE_TOKENS * TP_SIZE, HC_MULT, D], dtype=pl.FP32)
-    slab_pre = pl.create_tensor([MOE_TOKENS * TP_SIZE, HC_MULT], dtype=pl.FP32)
     slab_mixed = pl.create_tensor([MOE_TOKENS * TP_SIZE, D], dtype=pl.BF16)
     owner_payload = pl.create_tensor([LOCAL_MOE_ROWS, D], dtype=pl.INT8)
     owner_scales = pl.create_tensor([LOCAL_MOE_ROWS, 1], dtype=pl.FP32)
@@ -815,7 +771,7 @@ def l2_prefill_fwd(
              layer_shared_w13, layer_shared_w1_scale, layer_shared_w2, layer_shared_w2_scale,
             layer_shared_w3_scale, next_pre, next_hidden,
             recv_meta, recv_x, recv_weights, arrived, data_arrived,
-            routed_output, combine_arrived, slab_hidden, slab_pre, slab_mixed,
+            routed_output, combine_arrived, slab_mixed,
             ffn_input_rows, ffn_post_rows, ffn_residual_rows, moe_statistics[layer],
             moe_gate_inputs, owner_payload, owner_scales, moe_route_indices[layer], moe_route_weights[layer],
             moe_ready, active, rank, layer - first_layer + 1, ffn_window, ffn_arrived,

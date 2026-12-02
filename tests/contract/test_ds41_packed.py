@@ -182,3 +182,26 @@ configure(sys.argv[1])
     result = subprocess.run([sys.executable, "-c", script, str(tmp_path)],
                             capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
+
+@pytest.mark.parametrize("sizes", [(6144, 2048), (2048, 6144)])
+def test_packed_scheduler_finishes_both_prompts_in_one_prefill(sizes):
+    from threading import Event
+    from models.deepseek_v4_1_flash_a3.batch import BatchScheduler
+    from models.deepseek_v4_1_flash_a3.packed import RequestHandle
+
+    calls = []
+
+    def advance(phase, queries, *, sampled_ids):
+        assert sampled_ids
+        calls.append((phase, [len(ids) for _, ids in queries]))
+        return {handle: len(ids) for handle, ids in queries}
+
+    packed = SimpleNamespace(slots=2, capacities=(8192, 16), advance_batch=advance,
+                             admit=lambda key, dp, n: RequestHandle(key, dp, int(key)), release=lambda handle: None)
+    scheduler = BatchScheduler(packed, dp_size=1, max_active=2, page_size=128, history_pages=128,
+                               chunk_size=8192, eos_id=3, metrics={})
+    jobs = [SimpleNamespace(key=str(i), tokens=[1] * n, max_tokens=1, ignore_eos=True, cancelled=Event())
+            for i, n in enumerate(sizes)]
+    assert scheduler.step(jobs) == [event for job, n in zip(jobs, sizes)
+                                    for event in [(job, "token", n), (job, "done", None)]]
+    assert calls == [("prefill", list(sizes))]
