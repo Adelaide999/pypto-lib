@@ -27,7 +27,7 @@ import argparse
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from .sparse_attention import CACHE_MAX_ROWS, SELECTED_KEYS
+from .sparse_attention import reuse_prefill_kv
 from . import config as C
 from .driver import PREFILL_MOE_SLAB_ROWS, default_prefill_slab_rows, forward_validation_argv, main
 
@@ -177,12 +177,12 @@ def _shared_prefill_prefix(starts: pl.Tensor[[Q_START_DYN], pl.INT32], logical_r
     prefix = pl.cast(-1, pl.INT32)
     if slots > 1:
         prefix = pl.cast(0, pl.INT32)
-        if logical_rows <= CACHE_MAX_ROWS:
-            for slot in pl.range(slots):
-                start = pl.read(starts, [slot])
-                end = pl.read(starts, [slot + 1])
-                if logical_rows < (end - start) * SELECTED_KEYS:
-                    prefix = end
+        for slot in pl.range(slots):
+            start = pl.read(starts, [slot])
+            end = pl.read(starts, [slot + 1])
+            use_shared = reuse_prefill_kv(logical_rows, end - start)
+            if use_shared:
+                prefix = end
     return prefix
 
 

@@ -47,6 +47,7 @@ KV_N_TILE = 64
 DECODE_QA_KV_N_TILE = 128
 DECODE_QA_KV_K_TILE = 512
 PREFILL_QKV_MIN_ROWS = 512
+PREFILL_BF16_QKV_MIN_ROWS = 256
 PREFILL_Q_B_MIN_ROWS = 1024
 PREFILL_Q_A_M_TILE = 128
 PREFILL_Q_A_K_TILE = 512
@@ -307,16 +308,20 @@ def make_prefill_input_projection(columns, name, n_tile, k_tile, m_tile, small_n
         @pl.jit.inline(auto_scope=False)
         def project_bf16(
             source: pl.Tensor, scales: pl.Tensor, weight: pl.Tensor, weight_scale: pl.Tensor,
-            output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
+            output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32], prefill: pl.constexpr,
         ):
-            return gemm(source, weight, output, num_tokens, D, columns, 128, 256, 24, name, 0, 0, 16, 2, 0)
+            if prefill and num_tokens >= PREFILL_BF16_QKV_MIN_ROWS:
+                gemm(source, weight, output, num_tokens, D, columns, 128, 256, 24, name, 0, 0, 128, 2, 0)
+            else:
+                gemm(source, weight, output, num_tokens, D, columns, 128, 256, 24, name, 0, 0, 16, 2, 0)
+            return output
 
         return project_bf16
 
     @pl.jit.inline(auto_scope=False)
     def project_int8(
         payload: pl.Tensor, scales: pl.Tensor, weight: pl.Tensor, weight_scale: pl.Tensor,
-        output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
+        output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32], prefill: pl.constexpr,
     ):
         if num_tokens >= PREFILL_QKV_MIN_ROWS:
             gemm_int8_tiled_nz(payload, scales, weight, weight_scale, output, num_tokens,
@@ -354,7 +359,7 @@ def q_proj_rope(
 ):
     tokens = pl.tensor.dim(query_latent, 0)
     projected = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
-    _project_qa(payload, scales, wq_a, wq_a_scale, projected, num_tokens)
+    _project_qa(payload, scales, wq_a, wq_a_scale, projected, num_tokens, True)
     padded_rows = (tokens + 15) // 16 * 16
     qb_payload = pl.create_tensor([padded_rows, Q_LORA], dtype=pl.INT8)
     qb_scales = pl.create_tensor([padded_rows, 1], dtype=pl.FP32)
@@ -417,7 +422,7 @@ def kv_proj_rope(
     window_kv: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
 ):
-    _project_kv(payload, scales, wkv, wkv_scale, kv_projection, num_tokens)
+    _project_kv(payload, scales, wkv, wkv_scale, kv_projection, num_tokens, True)
     if num_tokens >= 64:
         window_kv = normalize_rotate_prefill_kv(
             kv_projection, kv_norm_weight,
@@ -487,8 +492,8 @@ def _bf16_decode_inputs(
     wkv: pl.Tensor, wkv_scale: pl.Tensor, projected_q: pl.Tensor, projected_kv: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
 ):
-    _project_qa(payload, scales, wq_a, wq_a_scale, projected_q, num_tokens)
-    _project_kv(payload, scales, wkv, wkv_scale, projected_kv, num_tokens)
+    _project_qa(payload, scales, wq_a, wq_a_scale, projected_q, num_tokens, False)
+    _project_kv(payload, scales, wkv, wkv_scale, projected_kv, num_tokens, False)
     return projected_q, projected_kv
 
 

@@ -23,6 +23,7 @@ import torch
 
 
 from .softmax_precision import centered_exp_line, centered_exp_scores, normalized_quotient
+from .sparse_cache_plan import DIRECTORY_WIDTH, MAP_WORKERS, PAGE_ROWS, plan_selected_pages, rebase_selected_pages, select_row_stripe
 from .gemm import bf16_dot_sequential, bf16_ordered_accumulate
 from .compressor import golden_c1a_compressor
 from .compressor import golden_c2a_compressor
@@ -100,7 +101,23 @@ STREAM_KEY_READY = 0
 STREAM_SCORE_READY = 1
 STREAM_PROB_READY = 2
 STREAM_PV_READY = 3
-CACHE_MAX_ROWS = 32768
+# Budget the shared path's temporary GM tensors, including its stream and
+# FP32 stripe state. Inputs, outputs and persistent model caches are separate.
+PREFILL_KV_WORKSPACE_BYTES = 160 * 1024 * 1024
+PREFILL_KV_WORKSPACE_ROWS = PREFILL_KV_WORKSPACE_BYTES // (2 * HEAD_DIM)
+STREAM_STAGE_BYTES = STREAM_KEY_TILE * HEAD_DIM * 2 + LOCAL_H * (6 * STREAM_KEY_TILE + 4 * HEAD_DIM)
+# FFTS, readiness marker and a conservative margin for aligned allocations.
+STREAM_CONTROL_BYTES = 256 * 8 + 64 * 1024
+# Contiguous shared dequantization amortizes over far fewer queries than an
+# equal count of independently gathered 640-key rows. Preserve the tiny TP1 cohort.
+PREFILL_REUSE_ROWS_PER_QUERY = SELECTED_KEYS * 8
+PREFILL_COHORT_MIN_ROWS = 13 if TP_SIZE == 1 else 4
+# A short append can still select pages across almost the entire long history.
+# Charge the *observed* pages, not the allocator's reserved capacity.
+PREFILL_STRIPE_REUSE_ROWS_PER_QUERY = SELECTED_KEYS * 32
+# Online-softmax numerators are FP32. Bound their lifetime and size separately
+# on TP1, where each rank owns four times as many heads as on TP4.
+PREFILL_STRIPE_QUERY_ROWS = (64 * 1024 * 1024) // (4 * LOCAL_H * HEAD_DIM)
 PACKED_QUERY_TILE = 32
 PACKED_COHORT_TILE = 24
 PACKED_HEAD_TILE = min(32, CUBE_HEADS) if TP_SIZE == 1 else 16
@@ -1832,11 +1849,14 @@ def decode_packed_caches(
     decoded_window: pl.Tensor[[CACHE_WINDOW_ROWS, HEAD_DIM], pl.BF16],
     decoded_compressed: pl.Tensor[[CACHE_COMPRESSED_ROWS, HEAD_DIM], pl.BF16],
     ready: pl.Scalar[pl.TASK_ID],
+    window_pages: pl.Tensor,
+    compressed_pages: pl.Tensor,
+    indirect: pl.constexpr,
 ):
     window_rows = pl.tensor.dim(window, 0) * 128
     w = pl.reshape(window, [window_rows, HEAD_DIM])
     ws = pl.reshape(window_scale, [window_rows, HEAD_DIM // 32])
-    blocks = window_rows // GATHER_KEY_TILE
+    blocks = pl.tensor.dim(decoded_window, 0) // GATHER_KEY_TILE
     workers = pl.max(1, pl.min(pl.min(blocks, PREFILL_FP8_CACHE_WORKERS), pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="sparse_shared_window_decode", deps=[ready]) as window_ready:
         worker = pl.tile.get_block_idx()
@@ -1845,8 +1865,13 @@ def decode_packed_caches(
         end = (worker + 1) * blocks // workers
         for block in pl.range(begin, end):
             row = block * GATHER_KEY_TILE
-            w_payload = pl.tile.load(w, [row, 0], [GATHER_KEY_TILE, HEAD_DIM])
-            w_factors = pl.tile.load(ws, [row, 0], [GATHER_KEY_TILE, HEAD_DIM // 32])
+            source = row
+            if indirect:
+                window_page = pl.tile.load(window_pages, [0, row // 128], [1, 8], valid_shape=[1, 1])
+                window_page_id = pl.tile.read(window_page, [0, 0])
+                source = pl.cast(window_page_id, pl.INDEX) * 128 + row % 128
+            w_payload = pl.tile.load(w, [source, 0], [GATHER_KEY_TILE, HEAD_DIM])
+            w_factors = pl.tile.load(ws, [source, 0], [GATHER_KEY_TILE, HEAD_DIM // 32])
             w_scales = pl.cast(w_factors, pl.FP32)
             w_scale_column = pl.reshape(w_scales, [GATHER_KEY_TILE * (HEAD_DIM // 32), 1])
             w_values = decode_fp8_cache_values(w_payload, window_table, GATHER_KEY_TILE, HEAD_DIM)
@@ -1859,7 +1884,8 @@ def decode_packed_caches(
     compressed_rows = pl.tensor.dim(compressed, 0) * 128
     c = pl.reshape(compressed, [compressed_rows, HEAD_DIM // 2])
     cs = pl.reshape(compressed_scale, [compressed_rows, HEAD_DIM // 16])
-    workers = pl.max(1, pl.min(pl.min(compressed_rows // GATHER_KEY_TILE, CACHE_WORKERS), pl.system.available_aiv_count()))
+    blocks_c = pl.tensor.dim(decoded_compressed, 0) // GATHER_KEY_TILE
+    workers = pl.max(1, pl.min(pl.min(blocks_c, CACHE_WORKERS), pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="sparse_shared_compressed_decode", deps=[ready]) as compressed_ready:
         worker = pl.tile.get_block_idx()
         byte = pl.cast(pl.tile.arange(0, [1, 256], dtype=pl.INT32), pl.INT16, mode="rint")
@@ -1868,10 +1894,15 @@ def decode_packed_caches(
         low_bits = pl.sub(low, pl.mul(pl.shrs(low, 31), 65536))
         pair_table = pl.add(low_bits, pl.shls(high, 16))
         pair_tmp = pl.create_tile([1, FP4_PAIR_TILE], dtype=pl.INT32)
-        for block in pl.range(worker, compressed_rows // GATHER_KEY_TILE, workers):
+        for block in pl.range(worker, blocks_c, workers):
             row = block * GATHER_KEY_TILE
-            c_payload = pl.tile.load(c, [row, 0], [GATHER_KEY_TILE, HEAD_DIM // 2])
-            c_factors = pl.tile.load(cs, [row, 0], [GATHER_KEY_TILE, HEAD_DIM // 16])
+            source = row
+            if indirect:
+                compressed_page = pl.tile.load(compressed_pages, [0, row // 128], [1, 8], valid_shape=[1, 1])
+                compressed_page_id = pl.tile.read(compressed_page, [0, 0])
+                source = pl.cast(compressed_page_id, pl.INDEX) * 128 + row % 128
+            c_payload = pl.tile.load(c, [source, 0], [GATHER_KEY_TILE, HEAD_DIM // 2])
+            c_factors = pl.tile.load(cs, [source, 0], [GATHER_KEY_TILE, HEAD_DIM // 16])
             signed = pl.reinterpret_view(c_payload, pl.INT8)
             half = pl.cast(signed, pl.FP16)
             byte_ids = pl.ands(pl.cast(half, pl.INT16, mode="rint"), 255)
@@ -1984,7 +2015,20 @@ def gather_decoded_rows(
 
 
 @pl.jit.inline(auto_scope=False)
-def _stream_decoded_kv(
+def _stream_buffers(capacity: pl.Scalar[pl.INDEX]):
+    blocks = pl.max(1, pl.min(pl.min(capacity, STREAM_WORKER_TILE), pl.system.available_cluster_count()))
+    stages = blocks * STREAM_SLOTS
+    parts = pl.create_tensor([capacity, 1], dtype=pl.INT32)
+    key_ring = pl.create_tensor([stages * STREAM_KEY_TILE, HEAD_DIM], dtype=pl.BF16)
+    scores = pl.create_tensor([stages * LOCAL_H, STREAM_KEY_TILE], dtype=pl.FP32)
+    weights = pl.create_tensor([stages * LOCAL_H, STREAM_KEY_TILE], dtype=pl.BF16)
+    projections = pl.create_tensor([stages * LOCAL_H, HEAD_DIM], dtype=pl.FP32)
+    ffts = pl.create_tensor([256], dtype=pl.INT64)
+    return parts, key_ring, scores, weights, projections, ffts
+
+
+@pl.jit.inline(auto_scope=False)
+def _stream_decoded_core(
     query: pl.Tensor,
     window: pl.Tensor,
     compressed: pl.Tensor,
@@ -1995,6 +2039,13 @@ def _stream_decoded_kv(
     active: pl.Scalar[pl.INT32],
     ready: pl.Scalar[pl.TASK_ID],
     indices_ready: pl.Scalar[pl.TASK_ID],
+    saved_stats: pl.Tensor,
+    saved_values: pl.Tensor,
+    phase: pl.Scalar[pl.INDEX],
+    phases: pl.Scalar[pl.INDEX],
+    striped: pl.constexpr,
+    parts: pl.Tensor, key_ring: pl.Tensor, scores: pl.Tensor, weights: pl.Tensor,
+    projections: pl.Tensor, ffts: pl.Tensor,
 ):
     """Stream selected BF16 KV tiles through a per-worker ring."""
     capacity = pl.tensor.dim(query, 0)
@@ -2002,7 +2053,6 @@ def _stream_decoded_kv(
     qflat = pl.reshape(query, [query_rows, HEAD_DIM])
     oflat = pl.reshape(output, [query_rows, HEAD_DIM])
     sinks = pl.reshape(sink, [1, LOCAL_H])
-    parts = pl.create_tensor([capacity, 1], dtype=pl.INT32)
     token_groups = (active + 7) // 8
     workers = pl.max(1, pl.min(pl.min(token_groups, STREAM_WORKER_TILE * 2), pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="prefill_sparse_kv_part_count", deps=[indices_ready]) as counted:
@@ -2021,12 +2071,6 @@ def _stream_decoded_kv(
             pl.store(pl.set_validshape(pl.cast(last, pl.INT32), valid_rows, 1), [start, 0], parts)
 
     blocks = pl.max(1, pl.min(pl.min(active, STREAM_WORKER_TILE), pl.system.available_cluster_count()))
-    stages = blocks * STREAM_SLOTS
-    key_ring = pl.create_tensor([stages * STREAM_KEY_TILE, HEAD_DIM], dtype=pl.BF16)
-    scores = pl.create_tensor([stages * LOCAL_H, STREAM_KEY_TILE], dtype=pl.FP32)
-    weights = pl.create_tensor([stages * LOCAL_H, STREAM_KEY_TILE], dtype=pl.BF16)
-    projections = pl.create_tensor([stages * LOCAL_H, HEAD_DIM], dtype=pl.FP32)
-    ffts = pl.create_tensor([256], dtype=pl.INT64)
     with pl.spmd(blocks, name_hint="prefill_sparse_kv_pipeline", deps=[counted, ready]) as complete:
         worker = pl.tile.get_block_idx()
         pl.system.set_ffts(ffts)
@@ -2121,17 +2165,50 @@ def _stream_decoded_kv(
                         softmax_m, softmax_l, merge_left, merge_right, alpha_new, softmax_alpha,
                     )
 
-                local_sink = pl.load(sinks, [0, head], [1, STREAM_HEAD_TILE], target_memory=pl.MemorySpace.Vec)
-                final_max = pl.maximum(local_sink, final_m)
-                correction = pl.exp(pl.sub(final_m, final_max))
-                final_den = pl.add(pl.mul(final_l, correction), pl.exp(pl.sub(local_sink, final_max)))
-                scale = pl.reshape(pl.div(correction, final_den), [STREAM_HEAD_TILE, 1])
-                out_left = pl.cast(pl.row_expand_mul(final_left, scale), pl.BF16, mode="rint")
-                out_right = pl.cast(pl.row_expand_mul(final_right, scale), pl.BF16, mode="rint")
                 row = token * LOCAL_H + head
-                pl.store(out_left, [row, 0], oflat)
-                pl.store(out_right, [row, STREAM_FEATURE_TILE], oflat)
+                if striped:
+                    if phase > 0:
+                        old_m = pl.load(saved_stats, [token, head], [1, STREAM_HEAD_TILE], target_memory=pl.MemorySpace.Vec)
+                        old_l = pl.load(saved_stats, [token, LOCAL_H + head], [1, STREAM_HEAD_TILE], target_memory=pl.MemorySpace.Vec)
+                        old_left = pl.load(saved_values, [row, 0], [STREAM_HEAD_TILE, STREAM_FEATURE_TILE], target_memory=pl.MemorySpace.Vec)
+                        old_right = pl.load(saved_values, [row, STREAM_FEATURE_TILE], [STREAM_HEAD_TILE, STREAM_FEATURE_TILE], target_memory=pl.MemorySpace.Vec)
+                        peak = pl.maximum(old_m, final_m)
+                        old_factor = pl.exp(pl.sub(old_m, peak))
+                        new_factor = pl.exp(pl.sub(final_m, peak))
+                        final_l = pl.add(pl.mul(old_l, old_factor), pl.mul(final_l, new_factor))
+                        final_m = peak
+                        old_col = pl.reshape(old_factor, [STREAM_HEAD_TILE, 1])
+                        new_col = pl.reshape(new_factor, [STREAM_HEAD_TILE, 1])
+                        final_left = pl.add(pl.row_expand_mul(old_left, old_col), pl.row_expand_mul(final_left, new_col))
+                        final_right = pl.add(pl.row_expand_mul(old_right, old_col), pl.row_expand_mul(final_right, new_col))
+                    if phase + 1 < phases:
+                        pl.store(final_m, [token, head], saved_stats)
+                        pl.store(final_l, [token, LOCAL_H + head], saved_stats)
+                        pl.store(final_left, [row, 0], saved_values)
+                        pl.store(final_right, [row, STREAM_FEATURE_TILE], saved_values)
+                if not striped or phase + 1 == phases:
+                    local_sink = pl.load(sinks, [0, head], [1, STREAM_HEAD_TILE], target_memory=pl.MemorySpace.Vec)
+                    final_max = pl.maximum(local_sink, final_m)
+                    correction = pl.exp(pl.sub(final_m, final_max))
+                    final_den = pl.add(pl.mul(final_l, correction), pl.exp(pl.sub(local_sink, final_max)))
+                    scale = pl.reshape(pl.div(correction, final_den), [STREAM_HEAD_TILE, 1])
+                    out_left = pl.cast(pl.row_expand_mul(final_left, scale), pl.BF16, mode="rint")
+                    out_right = pl.cast(pl.row_expand_mul(final_right, scale), pl.BF16, mode="rint")
+                    pl.store(out_left, [row, 0], oflat)
+                    pl.store(out_right, [row, STREAM_FEATURE_TILE], oflat)
     return complete
+
+
+@pl.jit.inline(auto_scope=False)
+def _stream_decoded_kv(
+    query: pl.Tensor, window: pl.Tensor, compressed: pl.Tensor, wi: pl.Tensor, ci: pl.Tensor,
+    sink: pl.Tensor, output: pl.Tensor, active: pl.Scalar[pl.INT32],
+    ready: pl.Scalar[pl.TASK_ID], indices_ready: pl.Scalar[pl.TASK_ID],
+):
+    parts, keys, scores, probs, values, ffts = _stream_buffers(pl.cast(active, pl.INDEX))
+    done = _stream_decoded_core(query, window, compressed, wi, ci, sink, output, active, ready, indices_ready,
+                                query, output, 0, 1, False, parts, keys, scores, probs, values, ffts)
+    return done
 
 
 @pl.jit.inline(auto_scope=False)
@@ -2154,7 +2231,7 @@ def _attend_cache_shared(
     decoded_compressed = pl.create_tensor([compressed_rows, HEAD_DIM], dtype=pl.BF16)
     window_ready, compressed_ready = decode_packed_caches(
         window, window_scale, compressed, compressed_scale,
-        decoded_window, decoded_compressed, query_ready,
+        decoded_window, decoded_compressed, query_ready, window_indices, compressed_indices, False,
     )
     ready = pl.system.task_dummy(deps=[window_ready, compressed_ready])
     _stream_decoded_kv(
@@ -2162,6 +2239,94 @@ def _attend_cache_shared(
         sink, output, num_tokens, ready, query_ready,
     )
     return output
+
+
+@pl.jit.inline(auto_scope=False)
+def _attend_page_stripes(
+    query: pl.Tensor, wi: pl.Tensor, window: pl.Tensor, ws: pl.Tensor, ci: pl.Tensor,
+    compressed: pl.Tensor, cs: pl.Tensor, sink: pl.Tensor, output: pl.Tensor,
+    wforward: pl.Tensor, cforward: pl.Tensor, wrows: pl.Scalar[pl.INDEX],
+    crows: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INT32], ready: pl.Scalar[pl.TASK_ID],
+    workspace_rows: pl.Scalar[pl.INDEX],
+):
+    # One dummy page represents an empty source on a stripe. Its indices are
+    # all masked. Keys from both sources share the same online softmax / sink.
+    stripe_rows = workspace_rows - 128
+    phases = (wrows + crows + stripe_rows - 1) // stripe_rows
+    arena = pl.create_tensor([workspace_rows, HEAD_DIM], dtype=pl.BF16)
+    capacity = pl.min(active, PREFILL_STRIPE_QUERY_ROWS)
+    saved_stats = pl.create_tensor([capacity, 2 * LOCAL_H], dtype=pl.FP32)
+    saved_values = pl.create_tensor([capacity * LOCAL_H, HEAD_DIM], dtype=pl.FP32)
+    stripe_wi = pl.create_tensor([capacity, 128], dtype=pl.INT32)
+    stripe_ci = pl.create_tensor([capacity, INDEX_TOPK], dtype=pl.INT32)
+    parts, keys, scores, probs, values, ffts = _stream_buffers(capacity)
+    previous = ready
+    for first in pl.range(0, active, PREFILL_STRIPE_QUERY_ROWS):
+        rows = pl.min(active - first, capacity)
+        q = pl.slice(query, [rows, LOCAL_H * HEAD_DIM], [first, 0])
+        out = pl.slice(output, [rows, LOCAL_H * HEAD_DIM], [first, 0])
+        wids = pl.slice(wi, [rows, 128], [first, 0])
+        cids = pl.slice(ci, [rows, INDEX_TOPK], [first, 0])
+        for phase in pl.range(phases):
+            lo = phase * stripe_rows
+            hi = pl.min(lo + stripe_rows, wrows + crows)
+            wbegin = pl.min(lo, wrows)
+            cbegin = pl.max(lo - wrows, 0)
+            wsize = pl.min(hi, wrows) - wbegin
+            csize = pl.max(hi - wrows, 0) - cbegin
+            wwork = pl.max(wsize, 128)
+            cwork = pl.max(csize, 128)
+            wp = pl.slice(wforward, [1, wwork // 128], [0, pl.min(wbegin, wrows - 128) // 128])
+            cp = pl.slice(cforward, [1, cwork // 128], [0, pl.min(cbegin, crows - 128) // 128])
+            dw = pl.slice(arena, [wwork, HEAD_DIM], [0, 0])
+            dc = pl.slice(arena, [cwork, HEAD_DIM], [wwork, 0])
+            wr, cr = decode_packed_caches(window, ws, compressed, cs, dw, dc, previous, wp, cp, True)
+            wi_ready = select_row_stripe(wids, stripe_wi, rows, wbegin, wsize, previous, 128)
+            ci_ready = select_row_stripe(cids, stripe_ci, rows, cbegin, csize, previous, INDEX_TOPK)
+            have_keys = pl.system.task_dummy(deps=[wr, cr])
+            have_ids = pl.system.task_dummy(deps=[wi_ready, ci_ready])
+            previous = _stream_decoded_core(q, dw, dc, stripe_wi, stripe_ci, sink, out, pl.cast(rows, pl.INT32),
+                                            have_keys, have_ids, saved_stats, saved_values, phase, phases, True,
+                                            parts, keys, scores, probs, values, ffts)
+    return previous
+
+
+@pl.jit.inline(auto_scope=False)
+def _attend_selected_pages(
+    query: pl.Tensor, wi: pl.Tensor, window: pl.Tensor, ws: pl.Tensor, ci: pl.Tensor,
+    compressed: pl.Tensor, cs: pl.Tensor, sink: pl.Tensor, output: pl.Tensor,
+    active: pl.Scalar[pl.INT32], ready: pl.Scalar[pl.TASK_ID],
+    workspace_rows: pl.Scalar[pl.INDEX], stripe_workspace_rows: pl.Scalar[pl.INDEX],
+):
+    wforward, wreverse, wcount, wplan = plan_selected_pages(wi, active, pl.tensor.dim(window, 0), ready, 128)
+    cforward, creverse, ccount, cplan = plan_selected_pages(ci, active, pl.tensor.dim(compressed, 0), ready, INDEX_TOPK)
+    wrows = pl.cast(pl.read(wcount, [0]), pl.INDEX) * 128
+    crows = pl.cast(pl.read(ccount, [0]), pl.INDEX) * 128
+    shared_rows = active
+    if wrows + crows > workspace_rows and (
+        stripe_workspace_rows < 2 * PAGE_ROWS or
+        wrows + crows > pl.cast(active, pl.INDEX) * PREFILL_STRIPE_REUSE_ROWS_PER_QUERY
+    ):
+        shared_rows = pl.cast(0, pl.INT32)
+    else:
+        local_wi = pl.create_tensor([active, 128], dtype=pl.INT32)
+        local_ci = pl.create_tensor([active, INDEX_TOPK], dtype=pl.INT32)
+        wi_ready = rebase_selected_pages(wi, wreverse, local_wi, active, wplan, 128)
+        ci_ready = rebase_selected_pages(ci, creverse, local_ci, active, cplan, INDEX_TOPK)
+        plan_ready = pl.system.task_dummy(deps=[wplan, cplan])
+        ids_ready = pl.system.task_dummy(deps=[wi_ready, ci_ready])
+        if wrows + crows <= workspace_rows:
+            decoded_w = pl.create_tensor([wrows, HEAD_DIM], dtype=pl.BF16)
+            decoded_c = pl.create_tensor([crows, HEAD_DIM], dtype=pl.BF16)
+            wr, cr = decode_packed_caches(window, ws, compressed, cs, decoded_w, decoded_c,
+                                           plan_ready, wforward, cforward, True)
+            keys_ready = pl.system.task_dummy(deps=[wr, cr])
+            _stream_decoded_kv(query, decoded_w, decoded_c, local_wi, local_ci, sink, output, active,
+                               keys_ready, ids_ready)
+        else:
+            _attend_page_stripes(query, local_wi, window, ws, local_ci, compressed, cs, sink, output,
+                                 wforward, cforward, wrows, crows, active, ids_ready, stripe_workspace_rows)
+    return output, shared_rows
 
 
 @pl.jit.inline(auto_scope=False)
@@ -2194,6 +2359,33 @@ def _attend_packed_block(
 
 
 @pl.jit.inline(auto_scope=False)
+def _available_kv_rows(remaining: pl.Scalar[pl.INDEX]):
+    return (pl.max(remaining, 0) // (2 * HEAD_DIM * PAGE_ROWS)) * PAGE_ROWS
+
+
+@pl.jit.inline(auto_scope=False)
+def _prefill_shared_budgets(active: pl.Scalar[pl.INT32], wpages: pl.Scalar[pl.INDEX], cpages: pl.Scalar[pl.INDEX]):
+    rows = pl.cast(active, pl.INDEX)
+    stages = pl.min(rows, STREAM_WORKER_TILE) * STREAM_SLOTS
+    free = PREFILL_KV_WORKSPACE_BYTES - STREAM_CONTROL_BYTES - stages * STREAM_STAGE_BYTES - rows * 4
+    banks = (wpages + DIRECTORY_WIDTH - 1) // DIRECTORY_WIDTH + (cpages + DIRECTORY_WIDTH - 1) // DIRECTORY_WIDTH
+    directory_bytes = 4 * (banks * DIRECTORY_WIDTH * (pl.min(rows, MAP_WORKERS) + 2) + wpages + cpages + 2)
+    compact_free = free - directory_bytes - rows * SELECTED_KEYS * 4
+    stripe_rows = pl.min(rows, PREFILL_STRIPE_QUERY_ROWS)
+    stripe_bytes = stripe_rows * 4 * (LOCAL_H * (HEAD_DIM + 2) + SELECTED_KEYS)
+    return _available_kv_rows(free), _available_kv_rows(compact_free), _available_kv_rows(compact_free - stripe_bytes)
+
+
+@pl.jit.inline(auto_scope=False)
+def reuse_prefill_kv(cache_rows: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INT32]):
+    amortized = pl.min(cache_rows, PREFILL_KV_WORKSPACE_ROWS)
+    use_shared = cache_rows < rows * SELECTED_KEYS or (
+        rows >= PREFILL_COHORT_MIN_ROWS and amortized <= rows * PREFILL_REUSE_ROWS_PER_QUERY
+    )
+    return use_shared
+
+
+@pl.jit.inline(auto_scope=False)
 def attend_packed(
     query: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16],
     window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
@@ -2218,16 +2410,27 @@ def attend_packed(
     cache_rows = (pl.tensor.dim(window, 0) + pl.tensor.dim(compressed, 0)) * 128
     # The packed host groups longer chunks first. Only those rows use the
     # cache-streaming reduction selected for the equivalent single request.
-    shared = pl.cast(0, pl.INT32)
-    if cache_rows <= CACHE_MAX_ROWS:
-        shared = pl.cast(pl.min(pl.max(shared_prefix, 0), num_tokens), pl.INT32)
-        if shared_prefix < 0 and cache_rows < num_tokens * SELECTED_KEYS:
+    shared = pl.cast(pl.min(pl.max(shared_prefix, 0), num_tokens), pl.INT32)
+    if shared_prefix < 0:
+        use_shared = reuse_prefill_kv(cache_rows, num_tokens)
+        if use_shared:
             shared = num_tokens
     if shared > 0:
-        _attend_cache_shared(
-            query, window_indices, window, window_scale, compressed_indices,
-            compressed, compressed_scale, sink, output, shared, ready,
+        dense_rows, compact_rows, stripe_rows = _prefill_shared_budgets(
+            shared, pl.tensor.dim(window, 0), pl.tensor.dim(compressed, 0),
         )
+        if cache_rows <= dense_rows:
+            _attend_cache_shared(
+                query, window_indices, window, window_scale, compressed_indices,
+                compressed, compressed_scale, sink, output, shared, ready,
+            )
+        elif compact_rows >= 2 * PAGE_ROWS:
+            output, shared = _attend_selected_pages(
+                query, window_indices, window, window_scale, compressed_indices, compressed, compressed_scale,
+                sink, output, shared, ready, compact_rows, stripe_rows,
+            )
+        else:
+            shared = pl.cast(0, pl.INT32)
     if shared < num_tokens:
         remaining = num_tokens - shared
         if TP_SIZE == 1 and remaining <= 12:
