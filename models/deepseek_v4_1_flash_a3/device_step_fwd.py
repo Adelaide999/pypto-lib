@@ -12,6 +12,8 @@ The position argument has an InOut ABI at both DSL boundaries. The layer
 kernels and their schedule are shared with the ordinary Decode graph.
 """
 
+from .dspark_taps import TAP_ROWS_DYN, TAP_WIDTH
+
 import pypto.language as pl
 import pypto.language.distributed as pld
 
@@ -253,6 +255,8 @@ def l2_decode_fwd(
     output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     ffn_window: pld.DistributedTensor[[DECODE_CAPACITY, D], pl.BF16],
     ffn_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    tap_row_indices: pl.Tensor[[TAP_ROWS_DYN], pl.INT32],
+    target_hidden: pl.InOut[pl.Tensor[[TAP_ROWS_DYN, TAP_WIDTH], pl.BF16]],
 ):
     compressed_token_rope_cos = pl.create_tensor([DECODE_CAPACITY, ROPE_DIM // 2], dtype=pl.FP32)
     compressed_token_rope_sin = pl.create_tensor([DECODE_CAPACITY, ROPE_DIM // 2], dtype=pl.FP32)
@@ -270,6 +274,7 @@ def l2_decode_fwd(
                                                             )
     result = decode_decoder(
                  encoder_hidden, encoder_pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight, wq_a, q_norm_weight, wq_b, wkv, kv_norm_weight, attn_sink, wo_a, wo_b, token_cos, token_sin, win_slot, win_indices, window_cache_pool, window_cache_scale_pool, compressed_cache_pool, compressed_cache_scale_pool, token_to_req_indices, positions, index_cache_pool, index_cache_scale_pool, c1a_index_block_table, c2a_compressor_wkv, c2a_compressor_wgate, c1a_compressor_wkv, query_start_loc, state_block_table, state_cache_pool, compressor_norm_weight, full_slot, index_wk, index_norm_weight, index_wq_b, index_weights_proj, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, ffn_norm_weight, gate_weight, correction_bias, routed_w1, routed_w2, routed_w3,  shared_w13, shared_w2, recv_meta, recv_x, recv_weights, arrived, data_arrived, routed_output, combine_arrived, moe_num_tokens, attention_num_tokens, rank, wq_a_scale, wq_b_scale, wkv_scale, index_wq_b_scale, routed_w1_scale, routed_w2_scale, routed_w3_scale, shared_w1_scale, shared_w2_scale, shared_w3_scale, output_window, output_arrived, ffn_window, ffn_arrived,
+                 tap_row_indices, target_hidden,
              )
     retire_prefill_signals(result, output_arrived, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE)
     retire_prefill_signals(result, ffn_arrived, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE)
@@ -390,6 +395,8 @@ def l3_decode_fwd(
     logit_row_indices: pl.Tensor[[EP_SIZE, MAX_LOGIT_ROWS], pl.INT32],
     logits: pl.Out[pl.Tensor[[EP_SIZE, MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
     sampled_ids: pl.Out[pl.Tensor[[EP_SIZE, MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
+    tap_row_indices: pl.Tensor[[EP_SIZE, TAP_ROWS_DYN], pl.INT32],
+    target_hidden: pl.InOut[pl.Tensor[[EP_SIZE, TAP_ROWS_DYN, TAP_WIDTH], pl.BF16]],
     execute_layers: ExecutionFlag = 1,
 ):
     """Run SWA with base RoPE and C2A/C1A with compressed-profile RoPE.
@@ -535,6 +542,7 @@ def l3_decode_fwd(
                 head_hidden, head_hidden_done, head_logits, head_logits_done,
                 output_window, output_arrived,
                 ffn_window, ffn_arrived,
+                tap_row_indices[rank], target_hidden[rank],
                 device=rank,
             )
     return logits, sampled_ids

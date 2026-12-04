@@ -22,7 +22,6 @@ from pathlib import Path
 
 import torch
 from tokenizers import Tokenizer
-from pypto.backend import BackendType
 from pypto.ir import DistributedConfig
 from pypto.ir.distributed_compiled_program import DistributedCompiledProgram
 from pypto.runtime import DeviceTensor, ExecutionMode, RunConfig
@@ -200,10 +199,13 @@ class ResidentGraphs:
     host_io: dict
     decode_inputs: DecodeInputs
     prefill_slab_rows: int
+    dspark_programs: list = dataclasses.field(default_factory=list)
+    dspark_inputs: object = None
 
     def reset(self):
         reset_caches(self.runtime, self.ranks, self.host_cache)
         self.engram.history.clear()
+        self.decode_inputs.images[1:].copy_(self.decode_inputs.images[0])
 
     def replay(self, tokenizer, request, memory, report, **kwargs):
         return run_request(
@@ -221,7 +223,7 @@ def open_resident_graphs(
     """Load weights and register the two forward programs for the lifetime of a worker."""
     if load_start is None:
         load_start = time.monotonic()
-    config = RunConfig(backend_type=BackendType.Ascend910B, execution_mode=ExecutionMode.ONBOARD,
+    config = RunConfig(platform="a2a3", execution_mode=ExecutionMode.ONBOARD,
                        distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0),
                        ring_heap=(4 * 1024**3, 4 * 1024**3, (4 if prefill_slab_rows >= 128 else 2) * 1024**3, 1024**3), ring_dep_pool=131072)
     program_dirs = (args.runtime_dir, args.decode_runtime_dir)
@@ -230,6 +232,13 @@ def open_resident_graphs(
     programs = [DistributedCompiledProgram.from_dir(path, backend_type=config.backend_type,
                 execution_mode=config.execution_mode, distributed_config=config.distributed_config)
                 for path in program_dirs]
+    dspark_programs = []
+    if getattr(args, "dspark", False):
+        from .dspark_runtime import stage_directories
+        dspark_programs = [DistributedCompiledProgram.from_dir(
+            path, backend_type=config.backend_type, execution_mode=config.execution_mode,
+            distributed_config=config.distributed_config,
+        ) for path in stage_directories(args.dspark_graph_dir, weights.checkpoint)]
     control_defaults = {"execute_layers": 1, "sample_dp_mask": (1 << C.DP_SIZE) - 1}
     parameters = [{p.name.removesuffix("__ssa_v0"): p for p in program._get_metadata()[0]} for program in programs]
     names = [list(params) for params in parameters]  # Dispatch in the compiled ABI order.
@@ -238,7 +247,8 @@ def open_resident_graphs(
     constants = set(weights.tensor_layouts) | cache_names | {"freqs_cos", "freqs_sin"}
     counts = {name: torch.zeros(16, dtype=torch.int32).share_memory_()
               for name in ("moe_num_tokens", "attention_num_tokens")}
-    outputs = {"x_hc_out": ((args.capacity, M.hc_mult, M.hidden_size), torch.float32),
+    outputs = {"target_hidden": ((C.DSPARK.context_rows, C.DSPARK.tap_width), torch.bfloat16),
+               "x_hc_out": ((args.capacity, M.hc_mult, M.hidden_size), torch.float32),
                "attn_hc_out": ((args.capacity, M.hc_mult, M.hidden_size), torch.float32),
                "pre_mix_out": ((args.capacity, M.hc_mult), torch.float32),
                "logits": ((16, M.vocab_size), torch.float32), "sampled_ids": ((16, 8), torch.int32)}
@@ -265,8 +275,14 @@ def open_resident_graphs(
         decode_inputs = input_type(
             {name: value for name, value in decode_template.items() if name in names[1] and name not in constants},
         )
-        host_io = {"logits": torch.empty((args.max_new_tokens, M.vocab_size), dtype=torch.float32).share_memory_(),
+        logit_capacity = max(8, args.max_new_tokens) if getattr(args, "dspark_validate_target", False) else args.max_new_tokens
+        host_io = {"logits": torch.empty((logit_capacity, M.vocab_size), dtype=torch.float32).share_memory_(),
                    "sampled_ids": torch.empty(8, dtype=torch.int32).share_memory_()}
+        dspark_inputs = None
+        if dspark_programs:
+            from .dspark_runtime import DSparkHostInputs
+            dspark_inputs = DSparkHostInputs()
+            host_io["dspark_context_count"] = torch.zeros(1, dtype=torch.int32).share_memory_()
         if request_slots > 1:
             # All blocks of a native cache start with the same payload or scale fill.
             for name, initial in initial_cache.items():
@@ -276,8 +292,11 @@ def open_resident_graphs(
                 template = prefill_template[name]
                 host_io["prefill_" + name] = torch.empty((2, *template.shape), dtype=template.dtype).share_memory_()
         worker = SwimlaneWorker if args.profile_all_steps is not None else DistributedWorker
-        with worker(programs, config, persistent=True, reset_persistent_windows=False,
-                    inherited_host_tensors=[*counts.values(), *host_io.values(), decode_inputs.images]) as runtime:
+        inherited = [*counts.values(), *host_io.values(), decode_inputs.images]
+        if dspark_inputs is not None:
+            inherited.extend(dspark_inputs.tensors)
+        with worker(programs + dspark_programs, config, persistent=True, reset_persistent_windows=False,
+                    inherited_host_tensors=inherited) as runtime:
             host_io["idle_inputs"] = tuple(
                 {name: template[name] for name in phase_names if name in template and name not in constants}
                 for template, phase_names in zip((prefill_template, decode_template), names, strict=True)
@@ -309,6 +328,8 @@ def open_resident_graphs(
                     elif name in weights.tensor_layouts and name not in ranks[0][rank]:
                         shape, dtype = weights.tensor_layouts[name]
                         handle = runtime.alloc_tensor(shape, dtype, worker_id=rank)
+                    elif name == "target_hidden":
+                        handle = runtime.alloc_tensor((args.decode_capacity, C.DSPARK.tap_width), torch.bfloat16, worker_id=rank)
                     elif name in constants or name in ("logits", "sampled_ids"):
                         handle = ranks[0][rank][name]
                     else:
@@ -360,7 +381,8 @@ def open_resident_graphs(
 
             host_io["prefill_dirty_groups"] = ()
             yield ResidentGraphs(runtime, programs, arguments, names, ranks, weights, engram, host_cache,
-                                 rope_tables, config, host_io, decode_inputs, prefill_slab_rows)
+                                 rope_tables, config, host_io, decode_inputs, prefill_slab_rows,
+                                 dspark_programs, dspark_inputs)
     finally:
         torch.set_num_threads(saved_threads)
 
@@ -411,6 +433,14 @@ def generate(args, devices, *, manifests):
             arguments, names, ranks = graphs.arguments, graphs.names, graphs.ranks
             host_cache, rope_tables, config = graphs.host_cache, graphs.rope_tables, graphs.config
             host_io, decode_inputs = graphs.host_io, graphs.decode_inputs
+            if getattr(args, "dspark_validate_target", False):
+                from .dspark_validation import validate_target
+                return validate_target(graphs, tokenizer, request, memory, report, args)
+            if getattr(args, "dspark", False):
+                from .dspark_runtime import DSparkSession
+                with ThreadPoolExecutor(max_workers=8) as uploads:
+                    session = DSparkSession(graphs, graphs.dspark_programs, owner, uploads)
+                    return session.benchmark(tokenizer, request, memory, report, args)
             if args.validate_layers:
                 from .validation import LayerValidationError, validate_layers
 

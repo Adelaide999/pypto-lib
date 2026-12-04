@@ -362,11 +362,11 @@ def lm_head(
 
 @pl.jit.inline
 def greedy_sample(
-    logits: pl.Tensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32],
-    sampled_ids: pl.Tensor[[MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32],
+    logits: pl.Tensor,
+    sampled_ids: pl.Tensor,
 ):
     """Select the first maximum token id from each full-vocabulary logits row."""
-    sample_tiles = MAX_LOGIT_ROWS
+    sample_tiles = pl.tensor.dim(logits, 0)
     sample_workers = pl.max(1, pl.min(sample_tiles, pl.system.available_aiv_count()))
     for sample_worker in pl.spmd(sample_workers, name_hint="lm_head_greedy_sample"):
         for row in pl.range(sample_worker, sample_tiles, sample_workers):

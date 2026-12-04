@@ -233,6 +233,7 @@ def prepare_decode_inputs(values):
         "x_hc": embedding[:, None, :].expand(-1, M.hc_mult, -1).contiguous(),
         "pre_mix": values["initial_pre"], "engram_lookup": values["engram_lookup"],
         "logit_row_indices": values["logit_rows"],
+        "tap_row_indices": torch.full((embedding.shape[0],), -1, dtype=torch.int32),
     }
     # Prefill metadata has encoder/decoder stages; decode starts from encoder rows.
     for name in ("window_slots", "window_indices", "token_to_req_indices", "position_ids", "query_start_loc"):

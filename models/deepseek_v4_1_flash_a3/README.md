@@ -134,3 +134,110 @@ After a device or reset failure, close the session.
 
 For continuous batching, `batch.BatchScheduler` accepts a `PackedSession` and
 redistributes unused Prefill capacity among requests on the same DP group.
+
+## DSpark on A3
+
+The serial DSpark entry uses the 1017 checkpoint's three `mtp.*` layers with
+128 experts and top-3 routing. The target remains DP4/TP4/EP16 with 384 experts
+and top-6 routing. It supports one global request, greedy selection, five draft
+tokens per round, and ordinary target Decode capacity 16. Device-managed Decode
+positions and the packed serving API are separate execution modes.
+
+Select the checkpoint before importing any model kernels. With the project
+Python/CANN environment active, compile the graphs and native binaries on CPU
+before requesting devices. The large Prefill orchestration can exceed the
+compiler's default 900-second timeout. Use a fresh output directory:
+
+```bash
+export CHECKPOINT=checkpoints/DeepSeek-V4.1-Flash-1017-w8a8
+export PYPTO_COMPILER_TIMEOUT=3600
+python - <<'PYTHON'
+import os
+from pathlib import Path
+from models.deepseek_v4_1_flash_a3.checkpoint_format import configure
+checkpoint = Path(os.environ["CHECKPOINT"])
+configure(checkpoint)
+from models.deepseek_v4_1_flash_a3.driver import compile_generation_graphs
+from models.deepseek_v4_1_flash_a3.dspark_runtime import compile_stages, stage_directories
+from models.deepseek_v4_1_flash_a3.weights import Checkpoint
+from pypto.ir.distributed_compiled_program import DistributedCompiledProgram
+from pypto.runtime.distributed_runner import _assemble_chip_callables
+
+root = Path("build_output/dspark-example")
+root.mkdir(exist_ok=False)
+compile_generation_graphs(
+    root / "prefill", root / "decode", devices=",".join(map(str, range(16))),
+    context=512, prefill_capacity=128, prefill_slab_rows=64, checkpoint=checkpoint,
+)
+weights = Checkpoint(checkpoint)
+compile_stages(root / "dspark", weights, list(range(16)))
+for path in [root / "prefill", root / "decode", *stage_directories(root / "dspark", weights)]:
+    # Match the loader used by DistributedWorker; no device is constructed here.
+    _assemble_chip_callables(DistributedCompiledProgram.from_dir(path))
+PYTHON
+```
+
+The pinned runtime's `from_dir` path consumes its legacy binary cache. Preparing
+only a `prebuilt/` directory does not populate that cache for these graphs.
+Keep the generated `cache/` directories with the graph artifacts.
+
+On shared machines, submit the following device execution through the site's
+task queue and use its allocated device list:
+
+```bash
+python -m models.deepseek_v4_1_flash_a3.generate \
+  --checkpoint "$CHECKPOINT" --devices "$TASK_DEVICE" \
+  --prompt "Explain speculative decoding." --chunk-size 128 --max-new-tokens 32 \
+  --dspark --graph-dir build_output/dspark-example \
+  --dspark-graph-dir build_output/dspark-example/dspark \
+  --result build_output/dspark-replay
+```
+
+Artifact loading checks source hashes, checkpoint metadata, precision, cache
+layout, and topology. The output directory contains `answer.txt`, `tokens.json`,
+and `result.json`.
+
+`--dspark-check-baseline` executes the same request with sequential greedy
+Decode and requires exact output token IDs in every replay. Add
+`--warmup-requests 5 --measured-requests 10` to warm both paths and collect
+separate latency samples in one resident session. The order alternates between
+normal Decode and DSpark. Cache resets and the other mode's execution are outside
+each request's timing. Reports include host page faults, storage read bytes,
+and Engram row-cache hits and misses for every request. Check these counters
+and the latency samples before treating the measured requests as warm.
+
+Engram retains up to 32768 dequantized rows per layer in a bounded CPU cache;
+file mappings use random-access advice. DSpark inputs and readback tensors use
+shared allocations registered before the worker starts. Inputs are uploaded as
+contiguous rank images through a reusable thread pool.
+
+`--dspark-validate-drafter` compares
+the first complete three-layer drafter call with the CPU W8A8 reference and
+reports the difference between the stored FP32 head and the BF16 runtime head.
+The drafter check adds CPU reference work to request wall time. Run without
+`--dspark-validate-drafter` when measuring performance.
+Without these flags, the result records execution without claiming numerical
+acceptance. Reports include the accepted length of every round, draft and target
+IDs, confidence, per-stage host wall times, and observed HBM occupancy.
+
+Target verification can be checked separately with `--dspark-validate-target`
+in place of `--dspark`. It forces accepted lengths 0 through 5, compares logits
+with sequential Decode, and checks the next step after rejecting a suffix.
+Operator checks live in their owning modules:
+
+```bash
+python -m models.deepseek_v4_1_flash_a3.dspark_state
+python -m models.deepseek_v4_1_flash_a3.dspark_taps --sim
+python -m models.deepseek_v4_1_flash_a3.dspark_attention --sim
+python -m models.deepseek_v4_1_flash_a3.dspark_context --checkpoint "$CHECKPOINT" --sim
+python -m models.deepseek_v4_1_flash_a3.dspark_markov --checkpoint "$CHECKPOINT" --sim
+python -m models.deepseek_v4_1_flash_a3.gate --checkpoint "$CHECKPOINT" --drafter --sim
+```
+
+The simulator requires a runtime built for `a2a3sim`. Target taps are the FP32
+mean of four HC streams before layers 37, 38, and 39, rounded to BF16. Only
+committed taps enter the private three-page BF16 drafter KV cache. Host acceptance
+rewinds logical positions and Engram history; the eight-entry C2A state ring
+retains the predecessor needed after rejection. Near the output or context limit,
+the entry uses single-token target Decode. The final emitted token remains the
+pending anchor and has no committed KV row.

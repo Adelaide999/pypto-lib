@@ -200,7 +200,7 @@ if __name__ == "__main__":
     for number, width, columns in ((1, D, MOE_INTER), (3, D, MOE_INTER), (2, MOE_INTER, D)):
         if checkpoint is not None:
             stem = f"layers.{args.layer}.ffn.shared_experts.w{number}"
-            weight, scale = checkpoint.projection(stem)
+            weight, scale = checkpoint.checkpoint.projection(stem)
         else:
             weight = torch.randint(-127, 128, (width, columns), dtype=torch.int8, generator=generator)
             scale = torch.full((1, columns), 0.02 / 127)

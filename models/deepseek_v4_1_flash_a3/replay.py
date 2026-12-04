@@ -95,6 +95,35 @@ class DecodeInputs:
             fields["query_start_loc"][1] = 1
             fields["logit_row_indices"][0] = 0 if image == 2 else -1
 
+    def stage_tokens(self, weights, engram, tokens, position, owner):
+        """Stage all target verification rows and rewind Engram to the committed prefix."""
+        count = len(tokens)
+        capacity = self.fields[0]["x_hc"].shape[0]
+        if not 1 <= count <= min(capacity, 16):
+            raise ValueError("verification rows must fit the input and LM head capacities")
+        ids = torch.tensor(tokens, dtype=torch.int64)
+        pos, slot, window, c1a_slot, c2a_slot = self.position_rows(position, count)
+        embedding = weights.lookup_rows(ids)
+        lookup = engram.lookup(ids, count, position, request_id=owner)
+        for image, fields in enumerate(self.fields[1:], 1):
+            fields["x_hc"].zero_()
+            fields["x_hc"][:count].copy_(embedding[:, None, :])
+            fields["engram_lookup"].zero_()
+            fields["engram_lookup"][:, :count].copy_(lookup)
+            for name, values in (("position_ids", pos), ("window_slots", slot),
+                                 ("window_indices", window), ("c1a_compressed_slots", c1a_slot),
+                                 ("c2a_compressed_slots", c2a_slot)):
+                fields[name].fill_(-1)
+                fields[name][:count].copy_(values)
+            fields["token_to_req_indices"].fill_(-1)
+            fields["token_to_req_indices"][:count] = 0
+            fields["query_start_loc"][1:] = count
+            fields["logit_row_indices"].fill_(-1)
+            fields["tap_row_indices"].fill_(-1)
+            fields["tap_row_indices"][:count] = torch.arange(count, dtype=torch.int32)
+            if image == 2:
+                fields["logit_row_indices"][:count] = torch.arange(count, dtype=torch.int32)
+
     def upload_live(self, runtime, rank, owner):
         image = self.images[2 if rank == owner else 1]
         target = self.devices[rank].data_ptr
@@ -152,7 +181,7 @@ def run_request(
     runtime, programs, arguments, names, ranks,
     weights, engram, tokenizer, request, host_cache, rope_tables,
     config, memory, report, *, options, host_io, decode_inputs, prefill_slab_rows, reference=None, teacher_forced=False,
-    audit=None, save_logits=None, label="greedy", profile=False, profile_dir=None,
+    audit=None, save_logits=None, label="greedy", profile=False, profile_dir=None, prefill_taps=None,
 ):
     """Submit prompt chunks followed by one Decode call per subsequent token."""
     if teacher_forced and reference is None:
@@ -224,6 +253,8 @@ def run_request(
                         cache_state=host_cache[rank], rope_tables=rope_tables, engram=engram, request_id=rank,
                         moe_slab_rows=prefill_slab_rows,
                     )
+                    if active and prefill_taps is not None:
+                        prefill_taps.prepare(values, position, len(ids))
                     inputs[active] = {name: value for name, value in values.items()
                                       if name in ranks[0][rank] and name not in constants}
                 # Both tables are read-only. An idle TP group retains the empty input
@@ -284,6 +315,8 @@ def run_request(
                 runtime.run(programs[index], *program_args, config=dispatch_config)
             engine_times.append(time.monotonic() - engine_start)
             print("A3_ENGINE_END", json.dumps(marker), flush=True)
+            if not index and prefill_taps is not None:
+                prefill_taps.after_prefill()
             committed += len(current_ids)
             report["decode_calls" if index else "prefill_calls"] += 1
             if step < 0:

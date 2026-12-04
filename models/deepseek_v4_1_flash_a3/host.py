@@ -164,6 +164,7 @@ def prepare_prefill_inputs(
             "state_cache", (len(state_tables), request_slots, C.STATE_CAPACITY, 2 * M.head_dim), torch.float32,
         ),
         "logit_rows": logit_rows,
+        "tap_row_indices": torch.full((C.DSPARK.context_rows,), -1, dtype=torch.int32),
     }
     validate_prefill_caches(values, table, compressed_tables, state_tables)
     return values

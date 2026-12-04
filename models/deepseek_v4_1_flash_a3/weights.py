@@ -22,6 +22,7 @@ if __name__ == "__main__":
 import hashlib
 import json
 import math
+import mmap
 import struct
 
 import torch
@@ -91,6 +92,7 @@ class Checkpoint:
     def __init__(self, root: str | Path):
         self.root = Path(root).expanduser().resolve()
         config = json.loads(self._path("config.json").read_text())
+        self.config = config
         text = config["text_config"]
         required = {
             "hidden_size": M.hidden_size,
@@ -187,7 +189,11 @@ class Checkpoint:
             file_bytes = path.stat().st_size
             if start < 0 or end - start != shape[0] * row_bytes or 8 + header_size + end > file_bytes:
                 raise ValueError(f"invalid safetensors range for {name}")
-            data = torch.from_file(str(path), shared=False, size=file_bytes, dtype=torch.uint8)
+            with path.open("rb") as file:
+                mapping = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_COPY)
+            if hasattr(mapping, "madvise"):
+                mapping.madvise(mmap.MADV_RANDOM)
+            data = torch.frombuffer(mapping, dtype=torch.uint8)
             table = data.narrow(0, 8 + header_size + start, end - start).reshape(shape[0], row_bytes)
             self._row_tables[name] = (table, entry["dtype"], shape[1])
         table, storage_dtype, width = self._row_tables[name]
@@ -206,6 +212,34 @@ class Checkpoint:
                     raise ValueError("safetensors header exceeds 64 MiB")
                 self._headers[shard] = json.loads(file.read(size))
         return self._headers[shard][name]
+
+    def projection(self, stem, *, output_slice=None, input_slice=None, output_major=False):
+        """Read a projection in its checkpoint dtype. BF16 inputs have no scales."""
+        weight = self.tensor(stem + ".weight")
+        if self.attention_format.input_dtype == "BF16" and stem.endswith((".attn.wq_a", ".attn.wkv")):
+            if weight.dtype != torch.bfloat16 or weight.ndim != 2:
+                raise ValueError(f"expected a BF16 attention input projection: {stem}")
+            if output_slice is not None:
+                weight = weight[output_slice]
+            if input_slice is not None:
+                weight = weight[:, input_slice]
+            return (weight if output_major else weight.t()).contiguous(), None
+        scale = self.tensor(stem + ".weight_scale")
+        offset = self.tensor(stem + ".weight_offset")
+        if weight.dtype != torch.int8 or weight.ndim != 2:
+            raise ValueError(f"expected an INT8 matrix: {stem}")
+        if scale.dtype != torch.float32 or scale.shape != (weight.shape[0], 1):
+            raise ValueError(f"expected per-output-channel FP32 scales: {stem}")
+        if offset.shape != scale.shape or bool(torch.count_nonzero(offset)):
+            raise ValueError(f"only symmetric zero-offset W8A8 is supported: {stem}")
+        if not bool(torch.isfinite(scale).all()) or bool((scale <= 0).any()):
+            raise ValueError(f"invalid quantization scales: {stem}")
+        if output_slice is not None:
+            weight, scale = weight[output_slice], scale[output_slice]
+        if input_slice is not None:
+            weight = weight[:, input_slice]
+        weight = weight.contiguous() if output_major else weight.t().contiguous()
+        return weight, scale.reshape(1, -1).contiguous()
 
     def rotation_blocks(self):
         """Read and validate the checkpoint's orthogonal 32-dimensional rotation blocks."""
@@ -359,34 +393,6 @@ class ResidentWeights:
             result[category] += math.prod(shape) * torch.empty((), dtype=dtype).element_size()
         return result
 
-    def projection(self, stem, *, output_slice=None, input_slice=None, output_major=False):
-        """Read a projection in its checkpoint dtype. BF16 inputs have no scales."""
-        weight = self.checkpoint.tensor(stem + ".weight")
-        if self.checkpoint.attention_format.input_dtype == "BF16" and stem.endswith((".attn.wq_a", ".attn.wkv")):
-            if weight.dtype != torch.bfloat16 or weight.ndim != 2:
-                raise ValueError(f"expected a BF16 attention input projection: {stem}")
-            if output_slice is not None:
-                weight = weight[output_slice]
-            if input_slice is not None:
-                weight = weight[:, input_slice]
-            return (weight if output_major else weight.t()).contiguous(), None
-        scale = self.checkpoint.tensor(stem + ".weight_scale")
-        offset = self.checkpoint.tensor(stem + ".weight_offset")
-        if weight.dtype != torch.int8 or weight.ndim != 2:
-            raise ValueError(f"expected an INT8 matrix: {stem}")
-        if scale.dtype != torch.float32 or scale.shape != (weight.shape[0], 1):
-            raise ValueError(f"expected per-output-channel FP32 scales: {stem}")
-        if offset.shape != scale.shape or bool(torch.count_nonzero(offset)):
-            raise ValueError(f"only symmetric zero-offset W8A8 is supported: {stem}")
-        if not bool(torch.isfinite(scale).all()) or bool((scale <= 0).any()):
-            raise ValueError(f"invalid quantization scales: {stem}")
-        if output_slice is not None:
-            weight, scale = weight[output_slice], scale[output_slice]
-        if input_slice is not None:
-            weight = weight[:, input_slice]
-        weight = weight.contiguous() if output_major else weight.t().contiguous()
-        return weight, scale.reshape(1, -1).contiguous()
-
     def upload(self, runtime, rank, handles, *, layers=None):
         """Upload each sharded payload and scale once to the selected worker."""
         if rank not in range(self.ranks):
@@ -414,15 +420,15 @@ class ResidentWeights:
         for layer in selected_layers:
             for target, suffix in self.input_projections:
                 output_slice = slice(lane * heads * M.head_dim, (lane + 1) * heads * M.head_dim) if target == "wq_b" else None
-                weight, scale = self.projection(f"layers.{layer}.{suffix}", output_slice=output_slice)
+                weight, scale = self.checkpoint.projection(f"layers.{layer}.{suffix}", output_slice=output_slice)
                 if scale is None:
                     copy(target, pack_bf16_nz(weight), layer, total_layers)
                 else:
                     copy(target, pack_projection_int8_nz(weight), layer, total_layers)
                     copy(target + "_scale", scale, layer, total_layers)
             shared = f"layers.{layer}.ffn.shared_experts"
-            gate, gate_scale = self.projection(shared + ".w1", output_major=True)
-            up, up_scale = self.projection(shared + ".w3", output_major=True)
+            gate, gate_scale = self.checkpoint.projection(shared + ".w1", output_major=True)
+            up, up_scale = self.checkpoint.projection(shared + ".w3", output_major=True)
             copy("shared_w13", pack_shared_gate_up(gate, up), layer, total_layers)
             copy("shared_w1_scale", gate_scale, layer, total_layers)
             copy("shared_w3_scale", up_scale, layer, total_layers)
@@ -447,7 +453,7 @@ class ResidentWeights:
             for local in range(self.local_experts):
                 expert = rank * self.local_experts + local
                 for projection in ("w1", "w2", "w3"):
-                    weight, scale = self.projection(f"layers.{layer}.ffn.experts.{expert}.{projection}",
+                    weight, scale = self.checkpoint.projection(f"layers.{layer}.ffn.experts.{expert}.{projection}",
                                                     output_major=True)
                     slot = layer * self.local_experts + local
                     copy("routed_" + projection, weight, slot, total_layers * self.local_experts)
@@ -464,7 +470,7 @@ class ResidentWeights:
         copy("c1a_compressor_wkv", checkpoint.tensor(f"layers.{source}.attn.compressor.wkv.weight").t())
         for slot, layer in enumerate(M.index_source_layer_ids):
             prefix = f"layers.{layer}.attn.indexer."
-            weight, scale = self.projection(prefix + "wq_b")
+            weight, scale = self.checkpoint.projection(prefix + "wq_b")
             copy("index_wq_b", weight, slot, len(M.index_source_layer_ids))
             copy("index_wq_b_scale", scale, slot, len(M.index_source_layer_ids))
             for target, suffix in (("index_wk", "wk.weight"), ("index_norm_weight", "k_norm.weight"),
@@ -503,13 +509,13 @@ def audit_checkpoint(weights):
     for layer in (0, 1, 2, 3, 14, 20, 21, 24):
         for suffix in suffixes:
             stem = f"layers.{layer}.{suffix}"
-            weight, scale = weights.projection(stem)
+            weight, scale = weights.checkpoint.projection(stem)
             shape = checkpoint.descriptor(stem + ".weight")["shape"]
             if tuple(weight.shape) != tuple(reversed(shape)):
                 raise ValueError(f"projection transpose shape mismatch: {stem}")
             if suffix == "attn.wq_b":
                 width = weight.shape[1] // TP_SIZE
-                shards = [weights.projection(stem, output_slice=slice(lane * width, (lane + 1) * width))
+                shards = [weights.checkpoint.projection(stem, output_slice=slice(lane * width, (lane + 1) * width))
                           for lane in range(TP_SIZE)]
                 if not torch.equal(torch.cat([shard[0] for shard in shards], 1), weight):
                     raise ValueError(f"Q-B payload reconstruction mismatch: {stem}")

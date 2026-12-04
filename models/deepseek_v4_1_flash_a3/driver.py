@@ -50,6 +50,7 @@ def build_specs(function, *, mode, capacity, history_capacity=HISTORY_CAPACITY, 
         "FWD_C2A_TABLE_DYN": c2a_pages, "FWD_C1A_TABLE_DYN": table_pages,
         "PREFILL_HISTORY_PAGES": pages, "PREFILL_C2A_TABLE": c2a_pages, "PREFILL_C1A_TABLE": table_pages,
         "ROPE_ROWS_DYN": history_capacity, "LOCAL_T_DYN": capacity, "T_DYN": capacity,
+        "TAP_ROWS_DYN": C.DSPARK.context_rows if mode == "prefill" else capacity,
         "Q_START_DYN": request_slots + 1, "STATE_BLOCKS_DYN": request_slots, "B_DYN": request_slots,
         "INDEX_POOL_BLOCKS_DYN": min(C.FLASH.candidate_topk_blocks, ((table_pages + 1) * 16 + 31) // 32 * 32),
     }
@@ -112,7 +113,9 @@ def manifest(mode, capacity, history_capacity=HISTORY_CAPACITY, *, slab_rows=64,
             "topology": TOPOLOGY, "moe_slab_rows": slab_rows, "capacity": capacity, "history_capacity": history_capacity,
             "request_slots_per_dp": request_slots, "weight_layout": C.WEIGHT_LAYOUT_VERSION, "cache_layout": C.CACHE_LAYOUT_VERSION,
             "quantization": "W8A8_DYNAMIC", "qa_kv_dtype": attention_format.input_dtype,
-            "rms_norm_eps": attention_format.rms_norm_eps, "sources": sources}
+            "rms_norm_eps": attention_format.rms_norm_eps, "sources": sources,
+            "state_capacity": C.STATE_CAPACITY, "tap_layers": list(C.DSPARK.tap_layers),
+            "tap_semantics": "pre_layer_fp32_hc_mean_to_bf16"}
 
 
 def load_manifest(directory, *, mode, capacity=None, request_slots=1,
@@ -222,11 +225,24 @@ def main(function, *, mode, capacity, slab_rows=None, argv=None):
     parser.add_argument("--execution-log", type=Path)
     parser.add_argument("--report", type=Path)
     parser.add_argument("--request-slots-per-dp", type=int, choices=range(1, C.MAX_BATCH_PER_DP + 1), default=1)
+    parser.add_argument("--dspark-validate-target", action="store_true")
+    parser.add_argument("--dspark", action="store_true", help="Run the serial five-draft DSpark path")
+    parser.add_argument("--dspark-graph-dir", type=Path)
+    parser.add_argument("--dspark-check-baseline", action="store_true", help="Compare DSpark with sequential greedy IDs")
+    parser.add_argument("--dspark-validate-drafter", action="store_true", help="Compare the first full drafter call with CPU reference")
     parser.add_argument("--sampled-id-only", action="store_true", help="Read only the greedy ID outside logit checks")
     parser.add_argument("--resident-decode-inputs", action="store_true", help="Reuse single-request Decode inputs")
     parser.add_argument("--device-decode-step", action="store_true", help="Advance positions in the single-slot Decode graph")
     parser.add_argument("--single-token-host-rows", action="store_true", help="Reuse Engram history and the active TP input prefix")
     args = parser.parse_args(argv)
+    if args.dspark and (args.device_decode_step or args.request_slots_per_dp != 1 or args.decode_capacity not in (None, 16)):
+        parser.error("DSpark requires ordinary Decode capacity 16 and one request slot")
+    if args.dspark and (args.reference_dir or args.validate_layers or args.profile_all_steps or args.dspark_validate_target):
+        parser.error("Use DSpark baseline validation separately from the frozen or target-only validation modes")
+    if (args.dspark_check_baseline or args.dspark_validate_drafter) and not args.dspark:
+        parser.error("DSpark validation options require --dspark")
+    if args.dspark and (args.save_logits or args.dump_logits):
+        parser.error("The serial DSpark entry supports ID/confidence reports, not full-logit dumps")
     if args.single_token_host_rows and not args.device_decode_step:
         parser.error("--single-token-host-rows requires --device-decode-step")
     if args.device_decode_step:
@@ -240,7 +256,7 @@ def main(function, *, mode, capacity, slab_rows=None, argv=None):
         parser.error("Use the packed session API to execute multi-slot artifacts")
     app_request = args.prompt is not None or args.tokens is not None or args.tokens_file is not None
     if args.max_new_tokens is None:
-        args.max_new_tokens = 3 if app_request else 8
+        args.max_new_tokens = 32 if args.dspark else 3 if app_request else 8
     chunk_default = 128 if app_request else C.PREFILL_MAX_TOKENS
     requested_chunk = args.chunk_size
     if requested_chunk is None:
@@ -264,7 +280,7 @@ def main(function, *, mode, capacity, slab_rows=None, argv=None):
         if function is None or args.capacity != capacity:
             parser.error("Compile with the phase's forward entry and its matching capacity")
         context = args.context_capacity or HISTORY_CAPACITY
-        config = dict(backend_type="a2a3", execution_mode=False, dump_passes=args.dump_passes,
+        config = dict(platform="a2a3", execution_mode=False, dump_passes=args.dump_passes,
                       distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0),
                       ring_dep_pool=131072, ring_heap=(4 * 1024**3, 4 * 1024**3, 2 * 1024**3, 1024**3))
         if args.output is not None:
@@ -323,6 +339,14 @@ def main(function, *, mode, capacity, slab_rows=None, argv=None):
     if context != manifests[1]["history_capacity"] or (args.context_capacity and context != args.context_capacity):
         parser.error("Both programs must share the requested history capacity")
     args.context_capacity = context
+    if args.dspark:
+        if args.dspark_graph_dir is None:
+            if args.output is None:
+                parser.error("Supply --dspark-graph-dir or --output to compile the DSpark stages")
+            from .dspark_runtime import compile_stages
+            from .weights import Checkpoint
+            args.dspark_graph_dir = args.output / "dspark"
+            compile_stages(args.dspark_graph_dir, Checkpoint(args.checkpoint), devices)
     if args.chunk_size > args.capacity:
         parser.error("Chunk size exceeds compiled Prefill capacity")
     from .generation import generate

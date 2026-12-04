@@ -388,6 +388,9 @@ class HostEngram:
         self.token_map = torch.tensor(token_map, dtype=torch.int64)
         self.pad_id = token_map[M.engram_pad_token_id]
         self.history = {}
+        self.row_cache_capacity = 32768
+        self.row_cache = {}
+        self.cache_hits = self.cache_misses = 0
         primes, seen = [], set()
         for layer in M.engram_layer_ids:
             buckets = []
@@ -459,6 +462,41 @@ class HostEngram:
             self.history[request_id] = compressed
         return result
 
+    def cached_rows(self, layer, row_ids):
+        """Read dequantized rows through a bounded direct-mapped CPU cache."""
+        if layer not in self.row_cache:
+            keys = torch.full((self.row_cache_capacity,), -1, dtype=torch.int64)
+            values = torch.empty((self.row_cache_capacity, M.engram_head_dim), dtype=torch.bfloat16)
+            self.row_cache[layer] = keys, values
+        keys, values = self.row_cache[layer]
+        slots = row_ids.remainder(self.row_cache_capacity)
+        hits = keys[slots] == row_ids
+        result = values[slots]
+        hit_count = int(hits.sum())
+        self.cache_hits += hit_count
+        self.cache_misses += row_ids.numel() - hit_count
+        if hit_count == row_ids.numel():
+            return result
+        missing, restore = torch.unique(row_ids[~hits], return_inverse=True)
+        prefix = f"layers.{layer}.engram.embed."
+        rows = self.checkpoint.tensor_rows(prefix + "weight", missing)
+        scales = self.checkpoint.tensor_rows(prefix + "scale", missing)
+        if rows.dtype != torch.int8 or rows.shape[-1] != M.engram_head_dim:
+            raise ValueError(f"unsupported native Engram table layout: {prefix}weight")
+        if scales.dtype != torch.float32 or scales.shape[-1] != M.engram_head_dim // 32:
+            raise ValueError(f"unsupported native Engram table scales: {prefix}scale")
+        decoded = (rows.unflatten(-1, (-1, 32)) * scales.unsqueeze(-1)).bfloat16().flatten(1)
+        result[~hits] = decoded[restore]
+        # Keep one deterministic row for each colliding cache slot.
+        missing_slots = missing.remainder(self.row_cache_capacity)
+        sorted_slots, order = missing_slots.sort()
+        keep = torch.ones_like(sorted_slots, dtype=torch.bool)
+        keep[:-1] = sorted_slots[:-1] != sorted_slots[1:]
+        selected = order[keep]
+        keys[missing_slots[selected]] = missing[selected]
+        values[missing_slots[selected]] = decoded[selected]
+        return result
+
     def lookup(self, token_ids, capacity, start_pos=0, *, request_id=0):
         """Dequantize selected group-32 rows into [2, capacity, 6144] BF16.
 
@@ -473,24 +511,10 @@ class HostEngram:
         width = self.primes.shape[1] * M.engram_head_dim
         result = torch.zeros((layers, capacity, width), dtype=torch.bfloat16)
         for slot, layer in enumerate(M.engram_layer_ids):
-            prefix = f"layers.{layer}.engram.embed."
             row_ids = hashes[slot].flatten()
-            repeated = len(token_ids) > 1 and hashes[slot, :, 0].unique().numel() * 2 <= len(token_ids)
-            if repeated:
-                row_ids, restore = torch.unique(row_ids, return_inverse=True)
-            rows = self.checkpoint.tensor_rows(prefix + "weight", row_ids)
-            scales = self.checkpoint.tensor_rows(prefix + "scale", row_ids)
-            if rows.dtype != torch.int8 or rows.shape[-1] != M.engram_head_dim:
-                raise ValueError(f"unsupported native Engram table layout: {prefix}weight")
-            if scales.dtype != torch.float32 or scales.shape[-1] != M.engram_head_dim // 32:
-                raise ValueError(f"unsupported native Engram table scales: {prefix}scale")
-            groups = rows.unflatten(-1, (-1, 32))
-            decoded = (groups * scales.unsqueeze(-1)).bfloat16().flatten(1)
+            decoded = self.cached_rows(layer, row_ids)
             dest = result[slot, :len(token_ids)].view(-1, M.engram_head_dim)
-            if repeated:
-                torch.index_select(decoded, 0, restore, out=dest)
-            else:
-                dest.copy_(decoded)
+            dest.copy_(decoded)
         return result
 
 

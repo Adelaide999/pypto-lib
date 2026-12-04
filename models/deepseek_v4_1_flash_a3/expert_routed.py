@@ -98,11 +98,12 @@ def expert_routed_scatter(
     prefill: pl.constexpr,
     routes_per_source: pl.constexpr,
     recv_capacity: pl.constexpr,
+    local_experts: pl.constexpr = N_LOCAL_EXPERTS,
 ):
     """Compute compact INT8 expert rows and return weighted outputs to their owners."""
     scales = pl.reshape(recv_mx_scale, [recv_capacity, 1])
-    completion = pl.array.create(N_LOCAL_EXPERTS, pl.TASK_ID)
-    for expert in pl.parallel(N_LOCAL_EXPERTS):
+    completion = pl.array.create(local_experts, pl.TASK_ID)
+    for expert in pl.parallel(local_experts):
         completion[expert] = pl.system.task_dummy(deps=[input_ready])
         count = pl.read(recv_expert_count, [expert, 0])
         if count > 0:
@@ -221,7 +222,7 @@ if __name__ == '__main__':
         for number, width, columns in ((1, D, MOE_INTER), (3, D, MOE_INTER), (2, MOE_INTER, D)):
             if args.checkpoint:
                 stem = f'layers.{args.layer}.ffn.experts.{expert}.w{number}'
-                weight, scale = weights.projection(stem, output_major=True)
+                weight, scale = weights.checkpoint.projection(stem, output_major=True)
             else:
                 weight = torch.randint(-127, 128, (columns, width), dtype=torch.int8, generator=gen)
                 scale = torch.full((1, columns), 0.02 / 127)

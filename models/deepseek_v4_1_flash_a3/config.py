@@ -239,7 +239,7 @@ FLASH = DeepSeekV41Config(
 
 
 BLOCK_SIZE = 128
-STATE_CAPACITY = 4
+STATE_CAPACITY = 8
 MAX_BATCH_PER_DP = 12
 DSPARK_SPEC_TOKENS = 5
 DSPARK_DRAFT_LAYERS = 3
@@ -259,7 +259,7 @@ INDEX_CACHE_GROUP = 32
 SWA_LAYER_COUNT = 2
 SHARED_NZ_PANEL = 64
 WEIGHT_LAYOUT_VERSION = "v41-a3-w8a8-dynamic-expert-nk-engram-qkv-wo-shared-nz-v9"
-CACHE_LAYOUT_VERSION = "v41-a3-u8-paged128-v1"
+CACHE_LAYOUT_VERSION = "v41-a3-u8-paged128-state8-taps-v2"
 
 # Parallel configuration.
 TP_SIZE = 4
@@ -269,3 +269,26 @@ N_LOCAL_EXPERTS = FLASH.n_routed_experts // EP_SIZE
 
 
 DECODE_INPUT_MAX_TOKENS = (DECODE_MAX_TOKENS + 15) // 16 * 16
+
+
+@dataclass(frozen=True)
+class DSparkConfig:
+    """1017 drafter dimensions independent of the target's expert topology."""
+
+    layers: int = 3
+    experts: int = 128
+    top_k: int = 3
+    local_experts: int = 8
+    query_rows: int = 5
+    verify_rows: int = 6
+    noise_token: int = 128799
+    markov_rank: int = 256
+    tap_layers: Tuple[int, ...] = (37, 38, 39)
+    tap_width: int = 15360
+    context_rows: int = 128
+    context_pages: int = 3
+    attention_indices: int = 192
+    weight_layout: str = "v41-a3-dspark-1017-bf16-head-v1"
+
+
+DSPARK = DSparkConfig()

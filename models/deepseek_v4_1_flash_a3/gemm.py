@@ -927,7 +927,7 @@ if __name__ == "__main__":
             weight = torch.randint(-127, 128, (256, 128), generator=generator, dtype=torch.int8)
             scales = torch.rand(1, 128, generator=generator) * 0.001
         else:
-            weight, scales = weights.projection(stem)
+            weight, scales = weights.checkpoint.projection(stem)
             columns = torch.cat((torch.arange(64), torch.arange(weight.shape[1] - 64, weight.shape[1])))
             weight = weight[:, columns].contiguous()
             if scales is not None:
