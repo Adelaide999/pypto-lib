@@ -1200,7 +1200,10 @@ def prefill_ffn_restore(
                 ffn_owned, ffn_window, ffn_arrived, group_base, tp_rank, num_tokens, ffn_epoch,
                 x_hc, post_mix, residual_mix, post_mix, x_hc_out, ffn_output, True,
             )
-    elif PACKED_ROUTED_WEIGHTS and num_tokens == 2 * TP_SIZE:
+    elif TP_SIZE == 4 and num_tokens == 2 * TP_SIZE:
+        # TP4 Decode owns two rows per rank. Read each owner's BF16 row and
+        # fuse the TP reduction with mHC post instead of materializing a full
+        # all-reduced FFN buffer first.
         decode_tp_owned_rows_post(
             ffn_owned, ffn_window, ffn_arrived, group_base, tp_rank, num_tokens, ffn_epoch,
             x_hc, post_mix, residual_mix, x_hc_out, ffn_output,
